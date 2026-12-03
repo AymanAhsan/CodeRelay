@@ -113,7 +113,7 @@ const make = Effect.gen(function* () {
   const threads = yield* ThreadManagement.ThreadManagementService;
   const launch = yield* ThreadLaunch.ThreadLaunchService;
   const checks = yield* TeamHubContractCheckService.TeamHubContractCheckService;
-  const resolveProject = yield* makeTeamProjectResolver;
+  const { resolve: resolveProject } = yield* makeTeamProjectResolver;
   const decisionLock = yield* Semaphore.make(1);
   const randomUUID = (yield* Crypto.Crypto).randomUUIDv4;
 

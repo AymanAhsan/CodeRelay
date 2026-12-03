@@ -30,6 +30,8 @@ export interface OpenApiCompatibilityResult {
 }
 
 export interface OpenApiSpecFile {
+  /** Names the file in messages, e.g. a short commit sha. Defaults to `path`. */
+  readonly ref?: string;
   readonly path: string;
   readonly content: string;
 }
@@ -118,6 +120,7 @@ async function validateSpec(file: OpenApiSpecFile, document: Schema) {
   } catch (cause) {
     return {
       ok: false as const,
+      reason: conciseError(cause),
       error: `${file.path} is not a valid OpenAPI document: ${conciseError(cause)}`,
     };
   }
@@ -428,7 +431,8 @@ function newRequiredParameters(baseline: Schema, proposed: Schema): Draft[] {
       if (!isRecord(newOperation) || !isRecord(oldOperation)) continue;
       const before = keyed(oldItem, oldOperation);
       for (const [key, param] of keyed(newItem, newOperation)) {
-        if (before.has(key) || param.required !== true || param.in === "body") continue;
+        if (before.get(key)?.required === true || param.required !== true || param.in === "body")
+          continue;
         const endpoint = `${method.toUpperCase()} ${path}`;
         const name = String(param.name);
         out.push({
@@ -436,7 +440,7 @@ function newRequiredParameters(baseline: Schema, proposed: Schema): Draft[] {
           location: `paths.${path}.${method}.parameters.${name}`,
           endpoint,
           field: name,
-          change: `New required ${String(param.in)} parameter \`${name}\` on \`${endpoint}\``,
+          change: `${before.has(key) ? "The" : "New required"} ${String(param.in)} parameter \`${name}\` ${before.has(key) ? "is now required" : "was added"} on \`${endpoint}\``,
           impact: `Callers that do not send \`${name}\` are rejected`,
           suggestion: `Make \`${name}\` optional or give it a default`,
         });
@@ -494,16 +498,22 @@ export async function compareOpenApiSpecs(input: {
     );
   }
 
+  // The proposal is judged first, so its own defects are reported even when the baseline is bad.
+  const proposedValidation = await validateSpec(input.proposed, proposed.document);
+  if (!proposedValidation.ok) return result("invalid", proposed.format, proposedValidation.error);
+
   const baselineDetected = input.baseline === null ? null : detect(input.baseline);
-  if (baselineDetected?.kind === "invalid") {
-    return result("invalid", proposed.format, `Baseline: ${baselineDetected.reason}`);
-  }
+  // A broken baseline means the check cannot run. That blocks (`unavailable`) rather than passing.
+  const baselineBroken = (reason: string) =>
+    result(
+      "unavailable",
+      proposed.format,
+      `The baseline spec at ${input.baseline?.ref ?? input.baseline?.path} is not a valid OpenAPI document, so compatibility could not be checked: ${reason}`,
+    );
+  if (baselineDetected?.kind === "invalid") return baselineBroken(baselineDetected.reason);
   if (baselineDetected?.kind === "unsupported") {
     return result("unsupported", proposed.format, `Baseline: ${baselineDetected.reason}`);
   }
-
-  const proposedValidation = await validateSpec(input.proposed, proposed.document);
-  if (!proposedValidation.ok) return result("invalid", proposed.format, proposedValidation.error);
 
   // A baseline file that is not an OpenAPI document is no prior spec to compare against.
   if (baselineDetected === null || baselineDetected.kind === "not_openapi") {
@@ -521,7 +531,7 @@ export async function compareOpenApiSpecs(input: {
   }
   const baselineValidation = await validateSpec(input.baseline, baselineDetected.document);
   if (!baselineValidation.ok) {
-    return result("invalid", proposed.format, `Baseline: ${baselineValidation.error}`);
+    return baselineBroken(baselineValidation.reason);
   }
 
   try {

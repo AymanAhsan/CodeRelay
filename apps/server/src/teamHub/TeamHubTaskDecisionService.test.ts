@@ -410,8 +410,9 @@ describe("automatic task startup", () => {
     }).pipe(Effect.provide(harness.layer));
   });
 
-  for (const status of ["breaking", "invalid", "unavailable"] as const) {
-    it.effect(`never reserves allowance for a ${status} task`, () => {
+  it.effect.each(["breaking", "invalid", "unavailable"] as const)(
+    "never reserves allowance for a %s task",
+    (status) => {
       const harness = makeHarness({
         snapshot: { ...automaticSnapshot, tasks: [contractTask(checked(status))] },
       });
@@ -420,8 +421,8 @@ describe("automatic task startup", () => {
         expect(harness.reservations).toEqual([]);
         expect(harness.launched.size).toBe(0);
       }).pipe(Effect.provide(harness.layer));
-    });
-  }
+    },
+  );
 
   it.effect("skips a task whose check is stale after a revision", () => {
     const stale = contractTask(checked("compatible", { proposedSha: "9".repeat(40) }));
@@ -450,8 +451,9 @@ describe("contract compatibility gate on acceptance", () => {
     }).pipe(Effect.provide(harness.layer));
   const withTask = (task: TeamHubTask) => ({ ...snapshot, tasks: [task] });
 
-  for (const status of ["breaking", "invalid", "unavailable"] as const) {
-    it.effect(`blocks manual acceptance when the current check is ${status}`, () => {
+  it.effect.each(["breaking", "invalid", "unavailable"] as const)(
+    "blocks manual acceptance when the current check is %s",
+    (status) => {
       const harness = makeHarness({ snapshot: withTask(contractTask(checked(status))) });
       return Effect.gen(function* () {
         const result = yield* accept(harness);
@@ -464,8 +466,8 @@ describe("contract compatibility gate on acceptance", () => {
         expect(harness.launched.size).toBe(0);
         expect(harness.hubDecisions).toEqual([]);
       });
-    });
-  }
+    },
+  );
 
   it.effect(
     "runs a fresh check when the recorded one is stale, and stays blocked on failure",
@@ -494,15 +496,16 @@ describe("contract compatibility gate on acceptance", () => {
     });
   });
 
-  for (const status of ["compatible", "new_api", "unsupported"] as const) {
-    it.effect(`allows manual acceptance when the check is ${status}`, () => {
+  it.effect.each(["compatible", "new_api", "unsupported"] as const)(
+    "allows manual acceptance when the check is %s",
+    (status) => {
       const harness = makeHarness({ snapshot: withTask(contractTask(checked(status))) });
       return Effect.gen(function* () {
         expect((yield* accept(harness))._tag).toBe("Success");
         expect(harness.checkRuns).toEqual([]);
       });
-    });
-  }
+    },
+  );
 
   it("tells the task prompt reader the check compares specs only", () => {
     const prompt = taskPrompt(contractTask(checked("compatible")), "Bob");

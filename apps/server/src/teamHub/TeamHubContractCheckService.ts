@@ -30,6 +30,10 @@ import {
 import { makeTeamProjectResolver, TeamProjectError } from "./teamProject.ts";
 import * as TeamHubService from "./TeamHubService.ts";
 
+class CompareFailed extends Schema.TaggedError<CompareFailed>()("CompareFailed", {
+  cause: Schema.Defect(),
+}) {}
+
 export class TeamHubContractCheckError extends Schema.TaggedError<TeamHubContractCheckError>()(
   "TeamHubContractCheckError",
   {
@@ -154,7 +158,7 @@ const make = Effect.gen(function* () {
   const hub = yield* TeamHubService.TeamHubService;
   const git = yield* GitVcsDriver.GitVcsDriver;
   const launch = yield* ThreadLaunch.ThreadLaunchService;
-  const resolveProject = yield* makeTeamProjectResolver;
+  const { find: findProject, resolve: resolveProject } = yield* makeTeamProjectResolver;
   const randomUUID = (yield* Crypto.Crypto).randomUUIDv4;
   // One check at a time. Concurrent callers for the same commits then find the recorded result.
   const checkLock = yield* Semaphore.make(1);
@@ -186,7 +190,7 @@ const make = Effect.gen(function* () {
   };
 
   const cacheKey = (taskId: string, sha: string, baseline: TeamHubContractBaseline | null) =>
-    `${taskId}:${sha}:${baseline?.sha ?? ""}`;
+    `${taskId}:${sha}:${baseline?.kind ?? ""}:${baseline?.sha ?? ""}`;
 
   const run = Effect.fn("TeamHubContractCheckService.run")(function* (
     taskId: string,
@@ -199,11 +203,15 @@ const make = Effect.gen(function* () {
       task.contractBaseline ?? (contract.base ? { kind: "base_branch", ...contract.base } : null);
     const cached =
       pinned === null ? undefined : recorded.get(cacheKey(taskId, contract.sha, pinned));
-    if (!force && cached !== undefined) return cached;
+    if (!force && cached !== undefined) {
+      // The hub has not shown this result yet (a lost publish or a reconnect): send it again.
+      yield* hub
+        .publish({ type: "record_contract_check", taskId, check: cached })
+        .pipe(Effect.mapError(hubFailed));
+      return cached;
+    }
 
-    const { project } = yield* resolveProject(snapshot.team.repo).pipe(
-      Effect.mapError(projectFailed),
-    );
+    const project = yield* findProject(snapshot.team.repo).pipe(Effect.mapError(projectFailed));
     const cwd = project.workspaceRoot;
 
     const unavailable = (baseline: TeamHubContractBaseline | null, error: string) => ({
@@ -260,11 +268,29 @@ const make = Effect.gen(function* () {
           baseline: resolvedBaseline,
         };
       }
-      const result: OpenApiCompatibilityResult = yield* Effect.promise(() =>
-        compareOpenApiSpecs({
-          proposed: { path: contract.path, content: proposed.content },
-          baseline: base.kind === "found" ? { path: contract.path, content: base.content } : null,
-        }),
+      const result: OpenApiCompatibilityResult = yield* Effect.tryPromise({
+        try: () =>
+          compareOpenApiSpecs({
+            proposed: { path: contract.path, content: proposed.content },
+            baseline:
+              base.kind === "found"
+                ? {
+                    path: contract.path,
+                    ref: resolvedBaseline.sha.slice(0, 12),
+                    content: base.content,
+                  }
+                : null,
+          }),
+        catch: (cause) => new CompareFailed({ cause }),
+      }).pipe(
+        Effect.catch((cause) =>
+          Effect.succeed<OpenApiCompatibilityResult>({
+            status: "unavailable",
+            format: null,
+            findings: [],
+            error: `The compatibility checker failed: ${cause.cause instanceof Error ? cause.cause.message.slice(0, 300) : "unknown error"}`,
+          }),
+        ),
       );
       return { ...result, baseline: resolvedBaseline };
     }).pipe(
@@ -358,6 +384,15 @@ const make = Effect.gen(function* () {
         Effect.gen(function* () {
           const snapshot = state.snapshot;
           if (state.status !== "connected" || !snapshot) return;
+          const keyOf = (task: TeamHubTask) =>
+            `${task.id}:${task.contract?.sha}:${task.contractBaseline?.sha ?? task.contract?.base?.sha ?? ""}`;
+          // Forget tasks that left the queue so the set cannot grow without bound.
+          const live = new Set(
+            snapshot.tasks
+              .filter((task) => task.status === "suggested" && task.contract !== null)
+              .map(keyOf),
+          );
+          for (const key of attempted) if (!live.has(key)) attempted.delete(key);
           for (const task of snapshot.tasks) {
             if (
               task.status !== "suggested" ||
@@ -366,7 +401,7 @@ const make = Effect.gen(function* () {
               isTeamHubContractCheckCurrent(task)
             )
               continue;
-            const key = `${task.id}:${task.contract.sha}:${task.contractBaseline?.sha ?? task.contract.base?.sha ?? ""}`;
+            const key = keyOf(task);
             if (attempted.has(key)) continue;
             attempted.add(key);
             yield* checkTask(task.id).pipe(

@@ -1,5 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off - The fixture builds a real Git remote with the git CLI.
-import { execFileSync } from "node:child_process";
+import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -19,6 +19,7 @@ import {
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Stream from "effect/Stream";
 import { stringify } from "yaml";
 import * as ServerConfig from "../config.ts";
 import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
@@ -64,10 +65,14 @@ const spec = (idField: string) =>
 function makeRepo() {
   const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-contract-check-"));
   const git = (cwd: string, ...args: string[]) =>
-    execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.com", ...args], {
-      cwd,
-      encoding: "utf8",
-    }).trim();
+    NodeChildProcess.execFileSync(
+      "git",
+      ["-c", "user.name=Test", "-c", "user.email=test@example.com", ...args],
+      {
+        cwd,
+        encoding: "utf8",
+      },
+    ).trim();
   const remote = NodePath.join(root, "remote.git");
   const work = NodePath.join(root, "work");
   NodeFS.mkdirSync(remote);
@@ -144,7 +149,10 @@ const GitLayer = GitVcsDriver.layer.pipe(
   Layer.provideMerge(NodeServices.layer),
 );
 
-function makeHarness(task: TeamHubTask) {
+function makeHarness(
+  task: TeamHubTask,
+  options: { others?: ReadonlyArray<TeamHubTask>; emissions?: number } = {},
+) {
   const published: TeamHubClientMessage[] = [];
   const hubDecisions: string[] = [];
   const prompts: string[] = [];
@@ -153,13 +161,20 @@ function makeHarness(task: TeamHubTask) {
     selfId,
     members: [],
     summaries: [],
-    tasks: [task],
+    tasks: [task, ...(options.others ?? [])],
     notes: [],
     claims: [],
     contractChanges: [],
   };
+  const connected = {
+    url: "http://localhost:3000",
+    status: "connected" as const,
+    snapshot,
+    error: null,
+  };
   const dependencies = Layer.mergeAll(
     Layer.mock(TeamHubService.TeamHubService)({
+      stream: Stream.fromIterable(Array.from({ length: options.emissions ?? 1 }, () => connected)),
       state: Effect.succeed({
         url: "http://localhost:3000",
         status: "connected" as const,
@@ -300,6 +315,51 @@ describe("TeamHubContractCheckService", () => {
       expect(yield* (yield* TeamHubContractCheckService).checkTask("task")).toEqual(current);
       expect(harness.published).toEqual([]);
     }).pipe(Effect.provide(harness.layer));
+  });
+
+  it.live("republishes a cached result the hub has not shown yet", () => {
+    const harness = makeHarness(taskWith());
+    return Effect.gen(function* () {
+      const service = yield* TeamHubContractCheckService;
+      const first = yield* service.checkTask("task");
+      const second = yield* service.checkTask("task");
+      expect(second).toEqual(first);
+      expect(harness.recorded()).toEqual([first, first]);
+    }).pipe(Effect.provide(harness.layer));
+  });
+
+  describe("automatic checks", () => {
+    const other = (id: string, overrides: Partial<TeamHubTask>) => taskWith({ id, ...overrides });
+
+    it.live("checks only tasks this server is a party to that lack a current result", () => {
+      const harness = makeHarness(taskWith({ id: "mine" }), {
+        others: [
+          other("not-mine", { authorId: "bob", assigneeId: "carol" }),
+          other("accepted", { status: "accepted" }),
+          other("no-contract", { contract: null, contractBaseline: null }),
+        ],
+      });
+      return Effect.gen(function* () {
+        yield* (yield* TeamHubContractCheckService).startAutomaticChecks;
+        expect(harness.recorded()).toHaveLength(1);
+        expect(harness.published).toMatchObject([
+          { type: "record_contract_check", taskId: "mine" },
+        ]);
+      }).pipe(Effect.provide(harness.layer));
+    });
+
+    it.live("does not run an unavailable check again for the same commits", () => {
+      const harness = makeHarness(
+        taskWith({
+          contractBaseline: { kind: "base_branch", branch: "main", sha: "f".repeat(40) },
+        }),
+        { emissions: 3 },
+      );
+      return Effect.gen(function* () {
+        yield* (yield* TeamHubContractCheckService).startAutomaticChecks;
+        expect(harness.recorded().map((check) => check.status)).toEqual(["unavailable"]);
+      }).pipe(Effect.provide(harness.layer));
+    });
   });
 
   describe("resolutions", () => {

@@ -81,8 +81,8 @@ const hasCommit = (git: GitVcsDriver.GitVcsDriver["Service"], cwd: string, sha: 
     .pipe(Effect.map((result) => result.exitCode === 0));
 
 /**
- * Makes `sha` readable locally. When it is missing, fetches `branch` into a private ref, which
- * (unlike FETCH_HEAD) concurrent fetches cannot overwrite from under a later read.
+ * Makes `sha` readable locally. When it is missing, fetches `branch` into a private ref and
+ * skips FETCH_HEAD, so a check cannot race the FETCH_HEAD reads in TeamHubDelegationService.
  */
 export const ensureCommit = (
   git: GitVcsDriver.GitVcsDriver["Service"],
@@ -99,6 +99,7 @@ export const ensureCommit = (
         "fetch",
         "--quiet",
         "--no-tags",
+        "--no-write-fetch-head",
         remote,
         `+refs/heads/${pin.branch}:refs/team-hub/contract-check/${pin.branch}`,
       ],

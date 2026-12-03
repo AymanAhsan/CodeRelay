@@ -20,8 +20,8 @@ export class TeamProjectError extends Schema.TaggedError<TeamProjectError>()("Te
 }) {}
 
 /**
- * Finds the local project for the team repo (the most recently used one when several match) and
- * the model and runtime mode a team thread should launch with.
+ * `find` locates the local project for the team repo (the most recently used one when several
+ * match). `resolve` also picks the model and runtime mode a team thread should launch with.
  */
 export const makeTeamProjectResolver = Effect.gen(function* () {
   const projects = yield* ProjectService.ProjectService;
@@ -29,7 +29,7 @@ export const makeTeamProjectResolver = Effect.gen(function* () {
   const settings = yield* ServerSettings.ServerSettingsService;
   const providerRegistry = yield* ProviderRegistry.ProviderRegistry;
 
-  return Effect.fn("teamProject.resolve")(function* (teamRepo: string) {
+  const find = Effect.fn("teamProject.find")(function* (teamRepo: string) {
     const canonicalKey = normalizeGitRemoteUrl(teamRepo);
     // Listed shells carry only cached identities; await the missing ones so a fresh clone matches.
     const shells = yield* projects.listShells().pipe(
@@ -77,6 +77,11 @@ export const makeTeamProjectResolver = Effect.gen(function* () {
       )[0]!;
     }
 
+    return project;
+  });
+
+  const resolve = Effect.fn("teamProject.resolve")(function* (teamRepo: string) {
+    const project = yield* find(teamRepo);
     const currentSettings = yield* settings.getSettings.pipe(
       Effect.mapError((cause) => new TeamProjectError({ reason: "project_lookup_failed", cause })),
     );
@@ -106,4 +111,6 @@ export const makeTeamProjectResolver = Effect.gen(function* () {
     }
     return { project, runtimeMode: resolved.defaultRuntimeMode, modelSelection };
   });
+
+  return { find, resolve };
 });

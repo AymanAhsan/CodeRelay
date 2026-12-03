@@ -171,8 +171,8 @@ describe("compareOpenApiSpecs", () => {
       proposed: yaml("api/users.yaml", spec()),
       baseline: { path: "api/users.yaml", content: "openapi: [3.0.3\npaths: {" },
     });
-    expect(result.status).toBe("invalid");
-    expect(result.error).toMatch(/^Baseline:/);
+    expect(result.status).toBe("unavailable");
+    expect(result.error).toContain("The baseline spec at");
   });
 
   it("treats a missing baseline as a new API when the proposal is valid", async () => {
@@ -225,5 +225,53 @@ describe("compareOpenApiSpecs", () => {
       paths: { "/x": { $ref: "../../secret.yaml#/paths/x" } },
     });
     expect((await compareOpenApiSpecs({ proposed, baseline })).status).toBe("unsupported");
+  });
+
+  it("reports a parameter that became required", async () => {
+    const withParam = (required: boolean) => ({
+      openapi: "3.0.3",
+      info: { title: "Users", version: "1.0.0" },
+      paths: {
+        "/users": {
+          get: {
+            parameters: [{ name: "tenant", in: "query", required, schema: { type: "string" } }],
+            responses: { "200": { description: "ok" } },
+          },
+        },
+      },
+    });
+    const result = await compareOpenApiSpecs({
+      proposed: yaml("api/users.yaml", withParam(true)),
+      baseline: yaml("api/users.yaml", withParam(false)),
+    });
+    expect(result.status).toBe("breaking");
+    expect(result.findings[0]).toMatchObject({ field: "tenant", endpoint: "GET /users" });
+    expect(result.findings[0]!.change).toContain("now required");
+  });
+
+  it("blocks as unavailable when the baseline is not a valid document", async () => {
+    const invalidBaseline = yaml("api/users.yaml", { openapi: "3.0.3", info: "nope", paths: {} });
+    for (const broken of [
+      { ...invalidBaseline, ref: "abc123def456" },
+      { path: "api/users.yaml", ref: "abc123def456", content: "openapi: [3.0.3\npaths: {" },
+    ]) {
+      const result = await compareOpenApiSpecs({
+        proposed: yaml("api/users.yaml", spec()),
+        baseline: broken,
+      });
+      expect(result.status).toBe("unavailable");
+      expect(result.error).toContain(
+        "The baseline spec at abc123def456 is not a valid OpenAPI document, so compatibility could not be checked:",
+      );
+    }
+  });
+
+  it("validates the proposed spec first even when the baseline is invalid", async () => {
+    const result = await compareOpenApiSpecs({
+      proposed: yaml("api/users.yaml", { openapi: "3.0.3", info: "nope", paths: {} }),
+      baseline: { path: "api/users.yaml", content: "openapi: [3.0.3\npaths: {" },
+    });
+    expect(result.status).toBe("invalid");
+    expect(result.error).toContain("not a valid OpenAPI document");
   });
 });
