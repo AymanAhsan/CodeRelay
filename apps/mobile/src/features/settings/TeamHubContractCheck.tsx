@@ -31,7 +31,7 @@ export function TeamHubContractCheck({
   const [outcome, setOutcome] = useState<{ ok: boolean; message: string } | null>(null);
   if (!view) return null;
 
-  const option = view.options.find((item) => item.id === (selected ?? view.options[0]?.id));
+  const option = view.options.find((item) => item.id === selected) ?? view.options[0];
   const text = option ? (texts[option.id] ?? option.defaultText) : "";
   const input = option ? teamHubContractResolutionInput(task, option.id, text) : null;
 

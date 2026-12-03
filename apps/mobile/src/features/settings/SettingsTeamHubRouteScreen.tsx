@@ -187,7 +187,7 @@ function TeamHubContent({ prepared }: { prepared: PreparedConnection }) {
         message: teamHubActionErrorMessage(squashAtomCommandFailure(outcome)),
       };
     }
-    const threadId = (outcome.value as { threadId?: string | null }).threadId ?? null;
+    const threadId = "threadId" in outcome.value ? outcome.value.threadId : null;
     if (threadId !== null) {
       navigation.dispatch(
         CommonActions.navigate("Thread", { environmentId: prepared.environmentId, threadId }),
@@ -650,6 +650,7 @@ function TeamHubContent({ prepared }: { prepared: PreparedConnection }) {
                       )}
                       {task.contract !== null && (
                         <TeamHubContractCheck
+                          key={task.contract.sha}
                           task={task}
                           disabled={busy || state.status !== "connected"}
                           onResolve={resolveContractCheck}
@@ -774,9 +775,21 @@ function TeamHubContent({ prepared }: { prepared: PreparedConnection }) {
                     )}
                     <Text className="text-foreground-muted">
                       {memberName(task.assigneeId)} ·{" "}
-                      {task.status === "done" ? "Done" : "In progress"}
+                      {task.status === "done"
+                        ? "Done"
+                        : task.status === "suggested"
+                          ? "Awaiting acceptance"
+                          : "In progress"}
                       {task.autoStarted ? " · Started automatically" : ""}
                     </Text>
+                    {task.status === "suggested" && task.contract !== null && (
+                      <TeamHubContractCheck
+                        key={task.contract.sha}
+                        task={task}
+                        disabled={busy || state.status !== "connected"}
+                        onResolve={resolveContractCheck}
+                      />
+                    )}
                     {task.autoStarted &&
                       task.threadId !== null &&
                       task.assigneeId === snapshot.selfId && (
