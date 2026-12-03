@@ -219,6 +219,26 @@ describe("incomingTeamHubTasks", () => {
     expect(incomingTeamHubTasks(state).map((task) => task.id)).toEqual(["incoming"]);
     expect(delegatedTeamHubTasks(null)).toEqual([]);
   });
+
+  it("lets the sender follow a posted contract task until the assignee decides", () => {
+    const contract = { branch: "api", path: "openapi.yaml", sha: "a".repeat(40) };
+    const state = snapshot([
+      task("posted", {
+        authorId: "self",
+        assigneeId: "bob",
+        contract,
+        contractAwaiting: "assignee",
+      }),
+      task("needs-agree", {
+        authorId: "self",
+        assigneeId: "bob",
+        contract,
+        contractAwaiting: "author",
+      }),
+      task("no-contract", { authorId: "self", assigneeId: "bob" }),
+    ]);
+    expect(delegatedTeamHubTasks(state).map((task) => task.id)).toEqual(["posted"]);
+  });
 });
 
 describe("withTeamHubOrigin", () => {

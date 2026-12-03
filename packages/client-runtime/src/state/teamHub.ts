@@ -111,13 +111,21 @@ export function incomingTeamHubTasks(
   ).sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
 }
 
-/** Work in progress and completed handoffs for either side of a task. */
+/**
+ * Work in progress and completed handoffs for either side of a task, plus contract tasks this
+ * member posted that are waiting on the assignee, so the sender can follow their compatibility check.
+ */
 export function delegatedTeamHubTasks(snapshot: TeamHubSnapshot | null) {
   return (
     snapshot?.tasks.filter(
       (task) =>
-        (task.status === "accepted" || task.status === "done") &&
-        (task.authorId === snapshot.selfId || task.assigneeId === snapshot.selfId),
+        ((task.status === "accepted" || task.status === "done") &&
+          (task.authorId === snapshot.selfId || task.assigneeId === snapshot.selfId)) ||
+        (task.status === "suggested" &&
+          task.authorId === snapshot.selfId &&
+          task.contract !== null &&
+          // Tasks waiting on the author already show among their incoming tasks.
+          teamHubTaskTurn(task, snapshot.selfId) === null),
     ) ?? []
   );
 }
