@@ -125,7 +125,8 @@ export const TeamHubContractRef = Schema.Struct({
 });
 export type TeamHubContractRef = typeof TeamHubContractRef.Type;
 
-const CheckText = Schema.String.check(Schema.isMaxLength(1000));
+// Results ride in the team snapshot that is rebroadcast on every change; keep them small.
+const CheckText = Schema.String.check(Schema.isMaxLength(500));
 
 /** One way the proposed spec can break a caller written against the baseline spec. */
 export const TeamHubContractCheckFinding = Schema.Struct({
@@ -136,7 +137,7 @@ export const TeamHubContractCheckFinding = Schema.Struct({
   /** The affected field or parameter, e.g. `userId`, when one can be named. */
   field: Schema.NullOr(Schema.String.check(Schema.isMaxLength(256))),
   /** Where in the spec, e.g. `paths./users/{id}.get.responses.200.content.application/json.schema`. */
-  location: Schema.String.check(Schema.isMaxLength(1000)),
+  location: Schema.String.check(Schema.isMaxLength(500)),
   /** What changed, in plain language. */
   change: CheckText,
   /** How an existing caller could break. */
@@ -194,7 +195,7 @@ export const TeamHubContractCheck = Schema.Struct({
   /** The baseline compared against. Null only when it could not be resolved (`unavailable`). */
   baseline: Schema.NullOr(TeamHubContractBaseline),
   format: Schema.NullOr(Schema.Literals(["openapi-yaml", "openapi-json"])),
-  findings: Schema.Array(TeamHubContractCheckFinding).check(Schema.isMaxLength(50)),
+  findings: Schema.Array(TeamHubContractCheckFinding).check(Schema.isMaxLength(20)),
   /** The validation error for `invalid`, or the cause for `unavailable`. */
   error: Schema.NullOr(CheckText),
   /** Set by the hub from the publishing member. */
