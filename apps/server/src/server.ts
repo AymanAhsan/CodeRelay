@@ -83,6 +83,7 @@ import * as TeamHubService from "./teamHub/TeamHubService.ts";
 import * as TeamHubActivityReporter from "./teamHub/TeamHubActivityReporter.ts";
 import * as TeamHubRepoAccessReporter from "./teamHub/TeamHubRepoAccessReporter.ts";
 import { teamHubHttpApiLayer } from "./teamHub/http.ts";
+import * as TeamHubContractCheckService from "./teamHub/TeamHubContractCheckService.ts";
 import * as TeamHubDelegationService from "./teamHub/TeamHubDelegationService.ts";
 import * as TeamHubTaskDecisionService from "./teamHub/TeamHubTaskDecisionService.ts";
 import * as ProjectEnrichmentService from "./project/ProjectEnrichmentService.ts";
@@ -642,15 +643,16 @@ const RuntimeMiscDependenciesLive = RuntimeCoreDependenciesLive.pipe(
 
 // Launches threads for accepted team tasks, so it consumes the core services.
 const TeamHubRuntimeDependenciesLive = Layer.mergeAll(
-  TeamHubTaskDecisionService.layer,
+  TeamHubTaskDecisionService.layer.pipe(Layer.provideMerge(TeamHubContractCheckService.layer)),
   TeamHubDelegationService.layer,
   TeamHubActivityReporter.layer,
   TeamHubRepoAccessReporter.layer,
 ).pipe(Layer.provideMerge(RuntimeMiscDependenciesLive));
 
-const RuntimeDependenciesLive = TeamHubTaskDecisionService.automaticTasksLayer.pipe(
-  Layer.provideMerge(TeamHubRuntimeDependenciesLive),
-);
+const RuntimeDependenciesLive = Layer.mergeAll(
+  TeamHubTaskDecisionService.automaticTasksLayer,
+  TeamHubContractCheckService.automaticChecksLayer,
+).pipe(Layer.provideMerge(TeamHubRuntimeDependenciesLive));
 
 const commandReadinessLayer = HttpRouter.middleware(
   (httpEffect) =>

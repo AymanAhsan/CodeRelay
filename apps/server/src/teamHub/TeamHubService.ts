@@ -107,7 +107,11 @@ export class TeamHubService extends Context.Service<
     readonly createInvite: Effect.Effect<TeamHubInvite, TeamHubError>;
     readonly listInvites: Effect.Effect<ReadonlyArray<TeamHubInviteRecord>, TeamHubError>;
     readonly revokeInvite: (inviteId: string) => Effect.Effect<void, TeamHubError>;
-    readonly updateRepo: (repo: string) => Effect.Effect<void, TeamHubError>;
+    /** `baseBranch`: omit to keep it, null to reset to the remote default branch. */
+    readonly updateRepo: (
+      repo: string,
+      baseBranch?: string | null,
+    ) => Effect.Effect<void, TeamHubError>;
     readonly updateAdvertisedUrl: (url: string) => Effect.Effect<void, TeamHubError>;
     readonly removeMember: (memberId: string) => Effect.Effect<void, TeamHubError>;
     readonly reserveAutoStart: (
@@ -650,7 +654,8 @@ const make = Effect.gen(function* () {
     createInvite: request("/api/invites", {}),
     listInvites: request("/api/invites"),
     revokeInvite: (inviteId) => request("/api/invites/revoke", { inviteId }),
-    updateRepo: (repo) => request("/api/team/repo", { repo }),
+    updateRepo: (repo, baseBranch) =>
+      request("/api/team/repo", baseBranch === undefined ? { repo } : { repo, baseBranch }),
     updateAdvertisedUrl: (url) => request("/api/team/advertised-url", { url }),
     removeMember: (memberId) => request("/api/members/remove", { memberId }),
     reserveAutoStart: (taskId, token, sha) =>

@@ -5,7 +5,10 @@ import {
   ProviderInstanceId,
   ThreadId,
   type OrchestrationProjectShell,
+  type TeamHubContractCheck,
+  type TeamHubContractCheckStatus,
   type TeamHubSnapshot,
+  type TeamHubTask,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as DateTime from "effect/DateTime";
@@ -17,6 +20,7 @@ import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import { makeProviderRegistryLayer } from "../provider/testUtils/providerRegistryMock.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as TeamHubContractCheckService from "./TeamHubContractCheckService.ts";
 import * as TeamHubService from "./TeamHubService.ts";
 import { TeamHubTaskDecisionService, layer, taskPrompt } from "./TeamHubTaskDecisionService.ts";
 
@@ -93,6 +97,29 @@ const snapshot: TeamHubSnapshot = {
   contractChanges: [],
 };
 
+const contractSha = "a".repeat(40);
+const baseline = { kind: "base_branch" as const, branch: "main", sha: "e".repeat(40) };
+const checked = (
+  status: TeamHubContractCheckStatus,
+  overrides: Partial<TeamHubContractCheck> = {},
+): TeamHubContractCheck => ({
+  status,
+  proposedSha: contractSha,
+  baseline,
+  format: "openapi-yaml",
+  findings: [],
+  error: null,
+  checkedBy: authorId,
+  checkedAt: 1,
+  ...overrides,
+});
+const contractTask = (check?: TeamHubContractCheck): TeamHubTask => ({
+  ...snapshot.tasks[0]!,
+  contract: { branch: "contract/search", path: "api/search.yaml", sha: contractSha },
+  contractBaseline: baseline,
+  ...(check ? { contractCheck: check } : {}),
+});
+
 function makeHarness(
   options: {
     matchingProject?: boolean;
@@ -102,8 +129,11 @@ function makeHarness(
     projects?: ReadonlyArray<OrchestrationProjectShell>;
     recentlyUsedProjectId?: ProjectId;
     snapshot?: TeamHubSnapshot;
+    /** What the check service returns when it is asked to run a check. */
+    runCheck?: TeamHubContractCheck;
   } = {},
 ) {
+  const checkRuns: string[] = [];
   const launched = new Map<ThreadId, { projectId: ProjectId; firstMessage: string }>();
   const hubDecisions: Array<"accepted" | "dismissed"> = [];
   const reservations: string[] = [];
@@ -144,6 +174,13 @@ function makeHarness(
             expect(acceptedThreadId).toBe(threadId);
           }
           hubDecisions.push(decision);
+        }),
+    }),
+    Layer.mock(TeamHubContractCheckService.TeamHubContractCheckService)({
+      checkTask: (id) =>
+        Effect.sync(() => {
+          checkRuns.push(id);
+          return options.runCheck ?? checked("compatible");
         }),
     }),
     Layer.mock(ProjectService.ProjectService)({
@@ -199,6 +236,7 @@ function makeHarness(
     hubDecisions,
     reservations,
     released,
+    checkRuns,
   };
 }
 
@@ -331,7 +369,7 @@ describe("automatic task startup", () => {
     tasks: [
       {
         ...snapshot.tasks[0]!,
-        contract: { branch: "contract/search", path: "api/search.yaml", sha: "a".repeat(40) },
+        ...contractTask(checked("compatible")),
       },
     ],
   };
@@ -372,6 +410,28 @@ describe("automatic task startup", () => {
     }).pipe(Effect.provide(harness.layer));
   });
 
+  for (const status of ["breaking", "invalid", "unavailable"] as const) {
+    it.effect(`never reserves allowance for a ${status} task`, () => {
+      const harness = makeHarness({
+        snapshot: { ...automaticSnapshot, tasks: [contractTask(checked(status))] },
+      });
+      return Effect.gen(function* () {
+        yield* (yield* TeamHubTaskDecisionService).startAutomaticTasks;
+        expect(harness.reservations).toEqual([]);
+        expect(harness.launched.size).toBe(0);
+      }).pipe(Effect.provide(harness.layer));
+    });
+  }
+
+  it.effect("skips a task whose check is stale after a revision", () => {
+    const stale = contractTask(checked("compatible", { proposedSha: "9".repeat(40) }));
+    const harness = makeHarness({ snapshot: { ...automaticSnapshot, tasks: [stale] } });
+    return Effect.gen(function* () {
+      yield* (yield* TeamHubTaskDecisionService).startAutomaticTasks;
+      expect(harness.reservations).toEqual([]);
+    }).pipe(Effect.provide(harness.layer));
+  });
+
   it.effect("does not attempt tasks when automatic acceptance is off", () => {
     const harness = makeHarness();
     return Effect.gen(function* () {
@@ -379,5 +439,73 @@ describe("automatic task startup", () => {
       expect(harness.reservations).toEqual([]);
       expect(harness.launched.size).toBe(0);
     }).pipe(Effect.provide(harness.layer));
+  });
+});
+
+describe("contract compatibility gate on acceptance", () => {
+  const accept = (harness: ReturnType<typeof makeHarness>) =>
+    Effect.gen(function* () {
+      const decisions = yield* TeamHubTaskDecisionService;
+      return yield* decisions.decideTask(taskId, "accepted").pipe(Effect.result);
+    }).pipe(Effect.provide(harness.layer));
+  const withTask = (task: TeamHubTask) => ({ ...snapshot, tasks: [task] });
+
+  for (const status of ["breaking", "invalid", "unavailable"] as const) {
+    it.effect(`blocks manual acceptance when the current check is ${status}`, () => {
+      const harness = makeHarness({ snapshot: withTask(contractTask(checked(status))) });
+      return Effect.gen(function* () {
+        const result = yield* accept(harness);
+        expect(result._tag).toBe("Failure");
+        if (result._tag === "Failure") {
+          expect(result.failure.reason).toBe("contract_check_blocked");
+          expect(result.failure.status).toBe(status);
+        }
+        expect(harness.checkRuns).toEqual([]);
+        expect(harness.launched.size).toBe(0);
+        expect(harness.hubDecisions).toEqual([]);
+      });
+    });
+  }
+
+  it.effect(
+    "runs a fresh check when the recorded one is stale, and stays blocked on failure",
+    () => {
+      const stale = contractTask(checked("compatible", { proposedSha: "9".repeat(40) }));
+      const harness = makeHarness({
+        snapshot: withTask(stale),
+        runCheck: checked("breaking"),
+      });
+      return Effect.gen(function* () {
+        const result = yield* accept(harness);
+        expect(result._tag).toBe("Failure");
+        expect(harness.checkRuns).toEqual([taskId]);
+        expect(harness.launched.size).toBe(0);
+      });
+    },
+  );
+
+  it.effect("accepts after the fresh check passes", () => {
+    const harness = makeHarness({ snapshot: withTask(contractTask()) });
+    return Effect.gen(function* () {
+      const result = yield* accept(harness);
+      expect(result._tag).toBe("Success");
+      expect(harness.checkRuns).toEqual([taskId]);
+      expect(harness.hubDecisions).toEqual(["accepted"]);
+    });
+  });
+
+  for (const status of ["compatible", "new_api", "unsupported"] as const) {
+    it.effect(`allows manual acceptance when the check is ${status}`, () => {
+      const harness = makeHarness({ snapshot: withTask(contractTask(checked(status))) });
+      return Effect.gen(function* () {
+        expect((yield* accept(harness))._tag).toBe("Success");
+        expect(harness.checkRuns).toEqual([]);
+      });
+    });
+  }
+
+  it("tells the task prompt reader the check compares specs only", () => {
+    const prompt = taskPrompt(contractTask(checked("compatible")), "Bob");
+    expect(prompt).toContain("does not verify that code matches the spec");
   });
 });

@@ -48,6 +48,7 @@ const member = (id: string, name: string, domains: string[]): TeamHubMember => (
 const alice = member("alice", "Alice", ["apps/web/**"]);
 const bob = member("bob", "Bob", ["api/**"]);
 
+const baseSha = "a".repeat(40);
 const contract: TeamHubContractRef = {
   branch: "contract/login-api",
   path: "api/auth.yaml",
@@ -60,12 +61,19 @@ function makeHarness(
     fetchFails?: boolean;
     notAncestor?: boolean;
     accepted?: boolean;
+    baseUnresolved?: boolean;
+    baseBranch?: string | null;
   } = {},
 ) {
   const published: TeamHubClientMessage[] = [];
   const gitCalls: string[][] = [];
   const snapshot: TeamHubSnapshot = {
-    team: { id: "team", name: "Engineering", repo: "https://github.com/example/repo.git" },
+    team: {
+      id: "team",
+      name: "Engineering",
+      repo: "https://github.com/example/repo.git",
+      ...(options.baseBranch === undefined ? {} : { baseBranch: options.baseBranch }),
+    },
     selfId: alice.id,
     members: options.members ?? [alice, bob],
     summaries: [],
@@ -105,6 +113,16 @@ function makeHarness(
       execute: ({ args }) =>
         Effect.sync(() => {
           gitCalls.push([...args]);
+          if (args[0] === "ls-remote") {
+            const stdout = args.includes("--symref")
+              ? "ref: refs/heads/main\tHEAD\n"
+              : `${baseSha}\t${args.at(-1)}\n`;
+            return {
+              exitCode: options.baseUnresolved ? 2 : 0,
+              stdout: options.baseUnresolved ? "" : stdout,
+              stderr: "",
+            } as never;
+          }
           const failed =
             (args[0] === "fetch" && options.fetchFails) ||
             (args[0] === "merge-base" && options.notAncestor);
@@ -188,10 +206,38 @@ describe("TeamHubDelegationService", () => {
       expect(harness.gitCalls).toEqual([
         ["fetch", "--quiet", "--no-tags", "origin", "refs/heads/contract/login-api"],
         ["merge-base", "--is-ancestor", contract.sha, "FETCH_HEAD"],
+        ["ls-remote", "--symref", "origin", "HEAD"],
+        ["ls-remote", "origin", "refs/heads/main"],
       ]);
       expect(harness.published).toEqual([
-        { type: "post_task", text: "Build the login API", assigneeId: "bob", contract },
+        {
+          type: "post_task",
+          text: "Build the login API",
+          assigneeId: "bob",
+          contract: { ...contract, base: { branch: "main", sha: baseSha } },
+        },
       ]);
+    }).pipe(Effect.provide(harness.layer));
+  });
+
+  it.effect("pins the team's configured base branch instead of the remote default", () => {
+    const harness = makeHarness({ baseBranch: "develop" });
+    return Effect.gen(function* () {
+      yield* post({ contract });
+      expect(harness.gitCalls.at(-1)).toEqual(["ls-remote", "origin", "refs/heads/develop"]);
+      expect(harness.published[0]).toMatchObject({
+        contract: { base: { branch: "develop", sha: baseSha } },
+      });
+    }).pipe(Effect.provide(harness.layer));
+  });
+
+  it.effect("does not post a contract whose base branch cannot be resolved", () => {
+    const harness = makeHarness({ baseUnresolved: true });
+    return Effect.gen(function* () {
+      const error = yield* Effect.flip(post({ contract }));
+      expect(error.reason).toBe("base_unresolved");
+      expect(error.message).toContain("base branch");
+      expect(harness.published).toEqual([]);
     }).pipe(Effect.provide(harness.layer));
   });
 
@@ -239,7 +285,7 @@ describe("TeamHubDelegationService", () => {
     return Effect.gen(function* () {
       const result = yield* post({ assigneeId: "dana", contract });
       expect(result.assigneeId).toBe("dana");
-      expect(harness.gitCalls).toHaveLength(2);
+      expect(harness.gitCalls).toHaveLength(4);
     }).pipe(Effect.provide(harness.layer));
   });
 

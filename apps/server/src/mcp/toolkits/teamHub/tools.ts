@@ -1,6 +1,8 @@
 import {
   OrchestratorMcpFailure,
   TeamHubContractChange,
+  TeamHubContractCheckFinding,
+  TeamHubContractCheckStatus,
   TeamHubContractRef,
   TeamHubDomains,
   TeamHubMember,
@@ -12,6 +14,7 @@ import {
 import * as Schema from "effect/Schema";
 import { Tool, Toolkit } from "effect/unstable/ai";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
+import * as TeamHubContractCheckService from "../../../teamHub/TeamHubContractCheckService.ts";
 import * as TeamHubDelegationService from "../../../teamHub/TeamHubDelegationService.ts";
 import * as TeamHubService from "../../../teamHub/TeamHubService.ts";
 import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
@@ -26,6 +29,7 @@ const shared = {
     ProjectService.ProjectService,
     TeamHubService.TeamHubService,
     TeamHubDelegationService.TeamHubDelegationService,
+    TeamHubContractCheckService.TeamHubContractCheckService,
   ],
 };
 
@@ -96,6 +100,21 @@ const ReviewContract = Tool.make("team_review_contract", {
   success: Schema.Struct({ sent: Schema.Boolean }),
 }).annotate(Tool.Destructive, false);
 
+const CheckContract = Tool.make("team_check_contract", {
+  ...shared,
+  description:
+    "Run (or read) the API compatibility check for a suggested contract task you posted or were assigned. " +
+    "It compares the OpenAPI spec at the task's commit with the baseline spec and reports breaking changes with suggested compatible alternatives. " +
+    "It compares two specs only; it does not verify that an implementation matches the spec, so a contract test is still needed.",
+  parameters: Schema.Struct({ taskId: Schema.String }),
+  success: Schema.Struct({
+    status: TeamHubContractCheckStatus,
+    findings: Schema.Array(TeamHubContractCheckFinding),
+    error: Schema.NullOr(Schema.String),
+    note: Schema.String,
+  }),
+}).annotate(Tool.Destructive, false);
+
 const ListContractChanges = Tool.make("list_contract_changes", {
   ...shared,
   description: "List recent route, schema, API, and contract file changes reported by teammates.",
@@ -134,6 +153,7 @@ export const TeamHubToolkit = Toolkit.make(
   ClaimFiles,
   SetDomains,
   ReviewContract,
+  CheckContract,
   ListContractChanges,
   CompleteTask,
   ReopenTask,
