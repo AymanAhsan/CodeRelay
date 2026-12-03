@@ -213,10 +213,37 @@ describe("compareOpenApiSpecs", () => {
     expect(result.findings[0]!.field).toBe("userId");
   });
 
-  it("does not block OpenAPI 3.1, which the checker cannot read", async () => {
+  it("leaves OpenAPI 3.1 to the review flow when there is nothing checkable to compare", async () => {
     const proposed = yaml("api/users.yaml", { ...spec(), openapi: "3.1.0" });
-    expect((await compareOpenApiSpecs({ proposed, baseline })).status).toBe("unsupported");
     expect((await compareOpenApiSpecs({ proposed, baseline: null })).status).toBe("unsupported");
+    const baseline31 = yaml("api/users.yaml", { ...spec(), openapi: "3.1.0" });
+    expect((await compareOpenApiSpecs({ proposed, baseline: baseline31 })).status).toBe(
+      "unsupported",
+    );
+  });
+
+  it("does not let a format change skip the check against a checkable baseline", async () => {
+    const moved = await compareOpenApiSpecs({
+      proposed: yaml("api/users.yaml", { ...spec(), openapi: "3.1.0" }),
+      baseline,
+    });
+    expect(moved.status).toBe("breaking");
+    expect(moved.findings).toHaveLength(1);
+    expect(moved.findings[0]).toMatchObject({
+      code: "spec.format.changed",
+      endpoint: null,
+      field: null,
+      change: "The spec moved from OpenAPI 3.0.3 to 3.1.0",
+      impact: "Compatibility with existing callers can't be verified",
+      suggestion:
+        "Keep the spec on 3.0.3 for this change, and migrate the format in a separate change",
+    });
+    const notSpec = await compareOpenApiSpecs({
+      proposed: { path: "api/users.yaml", content: "name: app\n" },
+      baseline,
+    });
+    expect(notSpec.status).toBe("breaking");
+    expect(notSpec.findings[0]!.change).toContain("no longer an OpenAPI document");
   });
 
   it("does not follow references to other files", async () => {
@@ -224,7 +251,8 @@ describe("compareOpenApiSpecs", () => {
       ...spec(),
       paths: { "/x": { $ref: "../../secret.yaml#/paths/x" } },
     });
-    expect((await compareOpenApiSpecs({ proposed, baseline })).status).toBe("unsupported");
+    expect((await compareOpenApiSpecs({ proposed, baseline })).status).toBe("breaking");
+    expect((await compareOpenApiSpecs({ proposed, baseline: null })).status).toBe("unsupported");
   });
 
   it("reports a parameter that became required", async () => {

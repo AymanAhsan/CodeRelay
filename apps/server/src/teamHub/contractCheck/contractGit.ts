@@ -2,7 +2,11 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as GitVcsDriver from "../../vcs/GitVcsDriver.ts";
 
-export const MAX_SPEC_BYTES = 2 * 1024 * 1024;
+/**
+ * Specs are parsed, validated and diffed synchronously on the server's event loop, so a large
+ * one would stall every client. Real API specs are far below this.
+ */
+export const MAX_SPEC_BYTES = 1024 * 1024;
 
 export class ContractGitError extends Schema.TaggedError<ContractGitError>()("ContractGitError", {
   reason: Schema.Literals(["base_unresolved", "commit_missing", "read_failed"]),
@@ -105,6 +109,15 @@ export const ensureCommit = (
       ],
       allowNonZeroExit: true,
     });
+    if (!(yield* hasCommit(git, cwd, pin.sha))) {
+      // A force-pushed branch can leave an agreed commit unreachable from its tip.
+      yield* git.execute({
+        operation: "TeamHubContractCheck.fetchCommit",
+        cwd,
+        args: ["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", remote, pin.sha],
+        allowNonZeroExit: true,
+      });
+    }
     if (!(yield* hasCommit(git, cwd, pin.sha))) {
       return yield* new ContractGitError({
         reason: "commit_missing",

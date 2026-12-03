@@ -177,6 +177,16 @@ export const teamHubHttpApiLayer = HttpApiBuilder.group(
                 if (cause.reason === "project_missing") {
                   return yield* failEnvironmentInvalidRequest("team_hub_project_missing");
                 }
+                if (cause.reason === "contract_check_blocked") {
+                  return yield* failEnvironmentInvalidRequest("team_hub_contract_check_blocked");
+                }
+                if (
+                  cause.reason === "disconnected" ||
+                  cause.reason === "contract_pending" ||
+                  cause.reason === "task_unavailable"
+                ) {
+                  return yield* failEnvironmentInvalidRequest("invalid_command");
+                }
                 return yield* failEnvironmentInternal("internal_error", cause);
               }),
             ),
@@ -193,7 +203,15 @@ export const teamHubHttpApiLayer = HttpApiBuilder.group(
                 if (cause.reason === "project_missing") {
                   return yield* failEnvironmentInvalidRequest("team_hub_project_missing");
                 }
-                if (cause.reason === "stale" || cause.reason === "task_unavailable") {
+                if (cause.reason === "stale") {
+                  return yield* failEnvironmentInvalidRequest("team_hub_contract_check_stale");
+                }
+                if (
+                  cause.reason === "task_unavailable" ||
+                  cause.reason === "provider_unavailable" ||
+                  cause.reason === "thread_launch_failed" ||
+                  cause.reason === "disconnected"
+                ) {
                   return yield* failEnvironmentInvalidRequest("invalid_command");
                 }
                 return yield* failEnvironmentInternal("internal_error", cause);

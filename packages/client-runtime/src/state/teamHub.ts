@@ -296,6 +296,14 @@ export type TeamHubAction =
     }
   | { readonly type: "resolveContractCheck"; readonly input: TeamHubContractResolutionInput };
 
+const TEAM_HUB_REQUEST_INVALID_MESSAGES: Partial<Record<string, string>> = {
+  team_hub_project_missing: "Clone the team repo and add it as a project to accept tasks.",
+  team_hub_contract_check_blocked:
+    "The API compatibility check hasn't passed for this contract revision. Resolve it before accepting.",
+  team_hub_contract_check_stale:
+    "The contract changed since this check. Review the newer revision first.",
+};
+
 export function teamHubActionErrorMessage(error: unknown): string {
   if (
     error !== null &&
@@ -303,9 +311,10 @@ export function teamHubActionErrorMessage(error: unknown): string {
     "_tag" in error &&
     error._tag === "EnvironmentRequestInvalidError" &&
     "reason" in error &&
-    error.reason === "team_hub_project_missing"
+    typeof error.reason === "string"
   ) {
-    return "Clone the team repo and add it as a project to accept tasks.";
+    const message = TEAM_HUB_REQUEST_INVALID_MESSAGES[error.reason];
+    if (message !== undefined) return message;
   }
   return error instanceof Error ? error.message : "The team hub request failed.";
 }

@@ -58,7 +58,7 @@ const conciseError = (error: unknown) =>
 // --- Parsing and detection ---------------------------------------------------------------
 
 type Detected =
-  | { readonly kind: "unsupported"; readonly reason: string }
+  | { readonly kind: "unsupported"; readonly reason: string; readonly version?: string }
   | { readonly kind: "invalid"; readonly reason: string }
   | { readonly kind: "not_openapi" }
   | {
@@ -96,6 +96,7 @@ function detect(file: OpenApiSpecFile): Detected {
   return {
     kind: "unsupported",
     reason: `${file.path} uses OpenAPI ${version}; only 2.0 and 3.0 can be compared.`,
+    version,
   };
 }
 
@@ -484,17 +485,55 @@ export async function compareOpenApiSpecs(input: {
     error: error === null ? null : clip(error),
   });
 
+  const baselineKind = input.baseline === null ? null : detect(input.baseline);
+  const baselineSpec = baselineKind?.kind === "spec" ? baselineKind : null;
+  const versionOf = (document: Schema) => String(document.openapi ?? document.swagger);
+
+  /**
+   * A proposal the checker cannot read is `unsupported` only when there was nothing checkable to
+   * compare it with. Against a checkable baseline it would let a format change skip the check.
+   */
+  const unreadable = (reason: string, format: OpenApiFormat | null, changed: string) => {
+    if (baselineSpec === null || input.baseline === null) {
+      return result("unsupported", format, reason);
+    }
+    const from = versionOf(baselineSpec.document);
+    return result("breaking", format, null, [
+      {
+        code: "spec.format.changed",
+        endpoint: null,
+        field: null,
+        location: clip(input.proposed.path),
+        change: changed.replace("{from}", from),
+        impact: "Compatibility with existing callers can't be verified",
+        suggestion: `Keep the spec on ${from} for this change, and migrate the format in a separate change`,
+      },
+    ]);
+  };
+
   const proposed = detect(input.proposed);
-  if (proposed.kind === "unsupported") return result("unsupported", null, proposed.reason);
+  if (proposed.kind === "unsupported") {
+    return unreadable(
+      proposed.reason,
+      null,
+      proposed.version === undefined
+        ? `${input.proposed.path} is no longer an OpenAPI document`
+        : `The spec moved from OpenAPI {from} to ${proposed.version}`,
+    );
+  }
   if (proposed.kind === "not_openapi") {
-    return result("unsupported", null, `${input.proposed.path} is not an OpenAPI document.`);
+    return unreadable(
+      `${input.proposed.path} is not an OpenAPI document.`,
+      null,
+      `${input.proposed.path} is no longer an OpenAPI document`,
+    );
   }
   if (proposed.kind === "invalid") return result("invalid", null, proposed.reason);
   if (hasExternalRef(proposed.document)) {
-    return result(
-      "unsupported",
-      proposed.format,
+    return unreadable(
       `${input.proposed.path} references other files, so it cannot be compared.`,
+      proposed.format,
+      "The spec now references other files, so it cannot be compared with {from}",
     );
   }
 

@@ -41,7 +41,7 @@ Choose an action on the result. None of them accepts the task or starts its agen
 - **Give custom instructions** or **Request a correction** sends your own guidance for a revision, such as fixing an invalid spec.
 - **Retry check** runs the check again for the same commits.
 
-Specs in other formats, or in an OpenAPI version the check can't read, show **Compatibility check unavailable** and follow the usual review. The check compares two specs. It doesn't verify that the finished implementation matches the spec, so keep a separate contract test for that.
+Specs in other formats, or in an OpenAPI version the check can't read, show **Compatibility check unavailable** and follow the usual review. Moving a checked spec to a format or version the check can't read counts as a breaking change, because callers can no longer be verified. The check compares two specs. It doesn't verify that the finished implementation matches the spec, so keep a separate contract test for that.
 
 ### Handing off a prompt before you send it
 

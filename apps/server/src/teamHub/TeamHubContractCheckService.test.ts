@@ -97,10 +97,18 @@ function makeRepo() {
     return tip;
   })();
   git(work, "push", "origin", "contract/users");
+  // A commit no branch reaches any more, as after a force push. Uploading it by sha still works
+  // because the remote keeps it under a hidden ref and allows reachable-sha requests.
+  git(work, "checkout", "-b", "orphan", breakingSha);
+  const orphanSha = write(SPEC_PATH, spec("renamed"));
+  git(work, "push", "origin", "orphan:refs/hidden/orphan");
+  git(work, "checkout", "main");
+  git(work, "branch", "-D", "orphan");
+  git(remote, "config", "uploadpack.allowAnySHA1InWant", "true");
   // The project's clone only knows `main`, so the contract commits must be fetched to be read.
   const reader = NodePath.join(root, "reader");
   git(root, "clone", "--single-branch", "--branch", "main", remote, reader);
-  return { work: reader, noSpecSha, baseSha, breakingSha, compatibleSha };
+  return { work: reader, orphanSha, noSpecSha, baseSha, breakingSha, compatibleSha };
 }
 
 const repo = makeRepo();
@@ -151,9 +159,14 @@ const GitLayer = GitVcsDriver.layer.pipe(
 
 function makeHarness(
   task: TeamHubTask,
-  options: { others?: ReadonlyArray<TeamHubTask>; emissions?: number } = {},
+  options: {
+    others?: ReadonlyArray<TeamHubTask>;
+    emissions?: number;
+    failPublishes?: number;
+  } = {},
 ) {
   const published: TeamHubClientMessage[] = [];
+  let failedPublishes = 0;
   const hubDecisions: string[] = [];
   const prompts: string[] = [];
   const snapshot: TeamHubSnapshot = {
@@ -181,7 +194,13 @@ function makeHarness(
         snapshot,
         error: null,
       }),
-      publish: (message) => Effect.sync(() => void published.push(message)),
+      publish: (message) =>
+        failedPublishes < (options.failPublishes ?? 0)
+          ? Effect.suspend(() => {
+              failedPublishes += 1;
+              return Effect.fail(new TeamHubService.TeamHubError({ reason: "down", cause: null }));
+            })
+          : Effect.sync(() => void published.push(message)),
       decideTask: (id) => Effect.sync(() => void hubDecisions.push(id)),
     }),
     Layer.mock(ProjectService.ProjectService)({
@@ -328,7 +347,52 @@ describe("TeamHubContractCheckService", () => {
     }).pipe(Effect.provide(harness.layer));
   });
 
+  it.live("clips long errors to what the hub accepts", () => {
+    const longPath = `api/${"x".repeat(900)}.yaml`;
+    const harness = makeHarness(
+      taskWith({
+        contract: {
+          branch: "contract/users",
+          path: longPath,
+          sha: repo.breakingSha,
+          base: { branch: "main", sha: repo.baseSha },
+        },
+      }),
+    );
+    return Effect.gen(function* () {
+      const check = yield* (yield* TeamHubContractCheckService).checkTask("task");
+      expect(check.status).toBe("invalid");
+      expect(check.error!.length).toBeLessThanOrEqual(500);
+    }).pipe(Effect.provide(harness.layer));
+  });
+
+  it.live("fetches a commit by sha when the branch no longer reaches it", () => {
+    const harness = makeHarness(
+      taskWith({
+        contract: {
+          branch: "contract/users",
+          path: SPEC_PATH,
+          sha: repo.orphanSha,
+          base: { branch: "main", sha: repo.baseSha },
+        },
+      }),
+    );
+    return Effect.gen(function* () {
+      const check = yield* (yield* TeamHubContractCheckService).checkTask("task");
+      expect(check.status).toBe("breaking");
+      expect(check.proposedSha).toBe(repo.orphanSha);
+    }).pipe(Effect.provide(harness.layer));
+  });
+
   describe("automatic checks", () => {
+    it.live("retries on a later emission when the hub failed to record the result", () => {
+      const harness = makeHarness(taskWith(), { emissions: 2, failPublishes: 1 });
+      return Effect.gen(function* () {
+        yield* (yield* TeamHubContractCheckService).startAutomaticChecks;
+        expect(harness.recorded()).toHaveLength(1);
+      }).pipe(Effect.provide(harness.layer));
+    });
+
     const other = (id: string, overrides: Partial<TeamHubTask>) => taskWith({ id, ...overrides });
 
     it.live("checks only tasks this server is a party to that lack a current result", () => {

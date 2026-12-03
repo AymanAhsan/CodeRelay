@@ -102,6 +102,10 @@ export const EnvironmentRequestInvalidReason = Schema.Literals([
   "scope_not_granted",
   "invalid_command",
   "team_hub_project_missing",
+  /** A contract task's API compatibility check has not passed for its current commits. */
+  "team_hub_contract_check_blocked",
+  /** A contract check action named a commit that a newer revision replaced. */
+  "team_hub_contract_check_stale",
   "invalid_history_cursor",
 ]);
 export type EnvironmentRequestInvalidReason = typeof EnvironmentRequestInvalidReason.Type;

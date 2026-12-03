@@ -89,6 +89,9 @@ export class TeamHubContractCheckService extends Context.Service<
   }
 >()("t3/teamHub/TeamHubContractCheckService") {}
 
+// The contract schema caps these strings; the hub rejects a record that exceeds them.
+const clip = (text: string) => text.slice(0, 500);
+
 const bullet = (finding: TeamHubContractCheckFinding) =>
   [
     `- ${finding.endpoint ?? "Spec"}${finding.field ? ` (${finding.field})` : ""}: ${finding.change}.`,
@@ -248,7 +251,7 @@ const make = Effect.gen(function* () {
           error:
             proposed.kind === "absent"
               ? `${contract.path} does not exist at the proposed commit.`
-              : `${contract.path} is larger than 2 MB.`,
+              : `${contract.path} is larger than 1 MB.`,
           baseline: resolvedBaseline,
         };
       }
@@ -264,7 +267,7 @@ const make = Effect.gen(function* () {
           status: "invalid" as const,
           format: null,
           findings: [],
-          error: `Baseline ${contract.path} is larger than 2 MB.`,
+          error: `Baseline ${contract.path} is larger than 1 MB.`,
           baseline: resolvedBaseline,
         };
       }
@@ -304,8 +307,14 @@ const make = Effect.gen(function* () {
       proposedSha: contract.sha,
       baseline: compared.baseline,
       format: compared.format,
-      findings: compared.findings,
-      error: compared.error,
+      findings: compared.findings.slice(0, 20).map((finding) => ({
+        ...finding,
+        location: clip(finding.location),
+        change: clip(finding.change),
+        impact: clip(finding.impact),
+        suggestion: finding.suggestion === null ? null : clip(finding.suggestion),
+      })),
+      error: compared.error === null ? null : clip(compared.error),
       checkedBy: snapshot.selfId,
       checkedAt: yield* Clock.currentTimeMillis,
     };
@@ -392,7 +401,12 @@ const make = Effect.gen(function* () {
               .filter((task) => task.status === "suggested" && task.contract !== null)
               .map(keyOf),
           );
+          const commitOf = (key: string) => key.split(":").slice(0, 2).join(":");
+          const liveCommits = new Set([...live].map(commitOf));
           for (const key of attempted) if (!live.has(key)) attempted.delete(key);
+          for (const key of recorded.keys()) {
+            if (!liveCommits.has(commitOf(key))) recorded.delete(key);
+          }
           for (const task of snapshot.tasks) {
             if (
               task.status !== "suggested" ||
@@ -405,12 +419,20 @@ const make = Effect.gen(function* () {
             if (attempted.has(key)) continue;
             attempted.add(key);
             yield* checkTask(task.id).pipe(
-              Effect.catch((error) =>
-                Effect.logWarning("Automatic contract check failed", {
+              Effect.catch((error) => {
+                // Nothing was recorded, so let a later emission try again.
+                if (
+                  error.reason === "hub_failed" ||
+                  error.reason === "project_missing" ||
+                  error.reason === "disconnected"
+                ) {
+                  attempted.delete(key);
+                }
+                return Effect.logWarning("Automatic contract check failed", {
                   taskId: task.id,
                   reason: error.reason,
-                }),
-              ),
+                });
+              }),
             );
           }
         }),
