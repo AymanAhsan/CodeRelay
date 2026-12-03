@@ -35,6 +35,8 @@ export function TeamHubContractCheck({
   const text = option ? (texts[option.id] ?? option.defaultText) : "";
   const input = option ? teamHubContractResolutionInput(task, option.id, text) : null;
 
+  // A resolved revise or follow-up must not be started twice; a new revision remounts via key.
+  const done = outcome?.ok === true && input?.type !== "retry_check";
   const run = async () => {
     if (!input) return;
     setPending(true);
@@ -98,11 +100,14 @@ export function TeamHubContractCheck({
               className="rounded-xl bg-grouped-card p-3 text-foreground"
             />
           )}
+          {option?.id === "plan_breaking_change" && !input && (
+            <Text className="text-foreground-muted">A reason is required.</Text>
+          )}
           {option && (
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={option.label}
-              disabled={disabled || pending || !input}
+              disabled={disabled || pending || !input || done}
               onPress={() => void run()}
               className="rounded-xl bg-accent px-4 py-2 disabled:opacity-50"
             >
