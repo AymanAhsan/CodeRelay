@@ -568,10 +568,32 @@ describe("contract compatibility checks", () => {
     });
     store.publish(bob, { type: "agree_contract", taskId: task().id, sha: sha("a") });
     expect(store.reserveAutoStart(bob, task().id, "t1", sha("a"))).toBe(false);
-    record(bob, checkFor(sha("a"), "breaking", base));
+    record(bob, checkFor(sha("a"), "unavailable", base));
     expect(store.reserveAutoStart(bob, task().id, "t2", sha("a"))).toBe(false);
     record(bob, checkFor(sha("a"), "compatible", base));
     expect(store.reserveAutoStart(bob, task().id, "t3", sha("a"))).toBe(true);
+    store.close();
+  });
+
+  it("keeps a blocking result for the same commits until a revision clears it", () => {
+    const { store, bob, task, record } = setup();
+    record(bob, checkFor(sha("a"), "breaking", base));
+    record(bob, checkFor(sha("a"), "compatible", base));
+    expect(task().contractCheck?.status).toBe("breaking");
+    expect(() => store.decideTask(bob, task().id, "accepted")).toThrow(/has not passed/);
+    store.close();
+  });
+
+  it("keeps opt-ins when only the base branch changes", () => {
+    const { store, alice, bob } = setup();
+    const policy = { trustedAuthorIds: [alice.id], remainingStarts: 2 };
+    store.publish(bob, { type: "set_auto_accept", policy });
+    const remaining = () =>
+      store.snapshot(bob, new Set()).members.find((m) => m.id === bob.id)?.autoAccept;
+    expect(store.updateRepo(alice, "repo", "develop")).toBe(false);
+    expect(remaining()).toEqual(policy);
+    expect(store.updateRepo(alice, "other-repo")).toBe(true);
+    expect(remaining()?.remainingStarts).toBe(0);
     store.close();
   });
 

@@ -467,7 +467,8 @@ export class HubStore {
   }
 
   /** `baseBranch`: undefined keeps the stored branch, null resets to the remote default. */
-  updateRepo(admin: MemberRow, repo: string, baseBranch?: string | null) {
+  /** Returns whether the repository itself changed; only then are opt-ins and access reset. */
+  updateRepo(admin: MemberRow, repo: string, baseBranch?: string | null): boolean {
     this.requireAdmin(admin, admin.team_id);
     const trimmed = repo.trim();
     if (!trimmed || trimmed.length > 256) throw new HubError("Invalid repository", 400);
@@ -481,6 +482,7 @@ export class HubStore {
     ) {
       throw new HubError("Invalid base branch", 400);
     }
+    const repoChanged = this.getTeam(admin.team_id).repo !== trimmed;
     this.db.prepare("UPDATE teams SET repo=? WHERE id=?").run(trimmed, admin.team_id);
     if (baseBranch !== undefined) {
       this.db
@@ -491,7 +493,12 @@ export class HubStore {
         )
         .run(...(baseBranch === null ? [admin.team_id] : [baseBranch, admin.team_id]));
     }
-    this.db.prepare("UPDATE members SET auto_accept_json='{}' WHERE team_id=?").run(admin.team_id);
+    if (repoChanged) {
+      this.db
+        .prepare("UPDATE members SET auto_accept_json='{}' WHERE team_id=?")
+        .run(admin.team_id);
+    }
+    return repoChanged;
   }
 
   updateAdvertisedUrl(admin: MemberRow, url: string) {
@@ -883,9 +890,13 @@ export class HubStore {
           stored &&
           stored.proposedSha === check.proposedSha &&
           stored.status !== "unavailable" &&
-          // A failed rerun never replaces a real result for the same commits.
+          // A real result for the same commits stands: a failed rerun never replaces it, and a
+          // blocking one stays until a revision clears it.
           (check.status === "unavailable" ||
-            (check.status === stored.status && stored.baseline?.sha === check.baseline?.sha))
+            (stored.baseline?.sha === check.baseline?.sha &&
+              (check.status === stored.status ||
+                stored.status === "breaking" ||
+                stored.status === "invalid")))
         ) {
           break;
         }
