@@ -77,6 +77,8 @@ import {
   TeamHubRevokeInviteInput,
   TeamHubState,
   TeamHubTaskDecisionInput,
+  TeamHubContractResolutionInput,
+  TeamHubContractResolutionResult,
   TeamHubTaskDecisionResult,
 } from "./teamHub.ts";
 
@@ -724,6 +726,14 @@ class EnvironmentTeamHubHttpApi extends HttpApiGroup.make("teamHub")
       headers: OptionalBearerHeaders,
       payload: TeamHubTaskDecisionInput,
       success: TeamHubTaskDecisionResult,
+      error: EnvironmentTeamHubErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.post("resolveContractCheck", "/api/team-hub/resolve-contract-check", {
+      headers: OptionalBearerHeaders,
+      payload: TeamHubContractResolutionInput,
+      success: TeamHubContractResolutionResult,
       error: EnvironmentTeamHubErrors,
     }).middleware(EnvironmentAuthenticatedAuth),
   )

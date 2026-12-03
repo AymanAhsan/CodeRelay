@@ -11,6 +11,7 @@ import type {
   TeamHubNetworkInput,
   TeamHubSnapshot,
   TeamHubTask,
+  TeamHubContractResolutionInput,
 } from "@t3tools/contracts/teamHub";
 import {
   matchesDomain,
@@ -277,14 +278,15 @@ export type TeamHubAction =
   | { readonly type: "publish"; readonly input: TeamHubClientMessage }
   | { readonly type: "invite" }
   | { readonly type: "revokeInvite"; readonly inviteId: string }
-  | { readonly type: "updateRepo"; readonly repo: string }
+  | { readonly type: "updateRepo"; readonly repo: string; readonly baseBranch?: string | null }
   | { readonly type: "updateAdvertisedUrl"; readonly url: string }
   | { readonly type: "removeMember"; readonly memberId: string }
   | {
       readonly type: "decideTask";
       readonly taskId: string;
       readonly decision: "accepted" | "dismissed";
-    };
+    }
+  | { readonly type: "resolveContractCheck"; readonly input: TeamHubContractResolutionInput };
 
 export function teamHubActionErrorMessage(error: unknown): string {
   if (
@@ -541,7 +543,13 @@ export const runTeamHubAction = Effect.fn("clientRuntime.teamHub.action")(functi
         ...common,
         url: (base) => makeEnvironmentHttpApiUrlBuilder(base).teamHub.updateRepo(),
         request: ({ client, headers }) =>
-          client.updateRepo({ headers, payload: { repo: action.repo } }),
+          client.updateRepo({
+            headers,
+            payload:
+              action.baseBranch === undefined
+                ? { repo: action.repo }
+                : { repo: action.repo, baseBranch: action.baseBranch },
+          }),
       });
     case "updateAdvertisedUrl":
       return yield* executeAuthenticatedEnvironmentHttpRequest({
@@ -575,5 +583,25 @@ export const runTeamHubAction = Effect.fn("clientRuntime.teamHub.action")(functi
         );
       }
       return result;
+    case "resolveContractCheck": {
+      const resolution = yield* executeAuthenticatedEnvironmentHttpRequest({
+        ...common,
+        url: (base) => makeEnvironmentHttpApiUrlBuilder(base).teamHub.resolveContractCheck(),
+        // Same as publish: a union request is overloaded on the client; the wire schema validates it.
+        request: ({ client, headers }) =>
+          client.resolveContractCheck({ headers, payload: action.input as never }),
+      });
+      // A revision thread opens like an accepted task's thread, so clients can navigate to it.
+      if (resolution.threadId !== null && synchronization) {
+        yield* waitForTeamHubThread(
+          synchronization.registry,
+          synchronization.shell,
+          resolution.threadId,
+        );
+      }
+      return resolution;
+    }
   }
 });
+
+export * from "./teamHubContractCheck.ts";
