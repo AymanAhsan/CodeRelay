@@ -8,7 +8,9 @@ import type {
   TeamHubAutoAccept,
   TeamHubClaim,
   TeamHubClientMessage,
+  TeamHubContractBaseline,
   TeamHubContractChange,
+  TeamHubContractCheck,
   TeamHubContractParty,
   TeamHubContractRef,
   TeamHubMember,
@@ -19,12 +21,23 @@ import type {
   TeamHubTask,
   TeamHubTaskResult,
 } from "@t3tools/contracts/teamHub";
-import { matchesDomain, normalizeTeamHubAdvertisedUrl } from "@t3tools/contracts/teamHub";
+import {
+  isTeamHubContractCheckCurrent,
+  matchesDomain,
+  normalizeTeamHubAdvertisedUrl,
+  teamHubContractCheckAllowsStart,
+} from "@t3tools/contracts/teamHub";
 import type { ThreadId } from "@t3tools/contracts";
 
 const IDLE_ACTIVITY: TeamHubActivity = { provider: null, working: false };
 
-type TeamRow = { id: string; name: string; repo: string; advertisedUrl: string | null };
+type TeamRow = {
+  id: string;
+  name: string;
+  repo: string;
+  advertisedUrl: string | null;
+  baseBranch: string | null;
+};
 type MemberRow = { id: string; team_id: string; name: string; role: "admin" | "member" };
 type BootstrapOperationRow = {
   payload_hash: string;
@@ -54,6 +67,9 @@ type TaskRow = {
   auto_started: number;
   contract_json: string | null;
   contract_awaiting: TeamHubContractParty | null;
+  contract_baseline_json: string | null;
+  contract_check_json: string | null;
+  agreed_contract_sha: string | null;
   created_at: number;
 };
 type NoteRow = { id: string; member_id: string; text: string; created_at: number };
@@ -66,6 +82,8 @@ type ContractRow = {
 };
 type ClaimRow = { path: string; member_id: string; expires_at: number };
 
+const parseJson = <T>(value: string | null): T | null =>
+  value === null ? null : (JSON.parse(value) as T);
 const hash = (value: string) => NodeCrypto.createHash("sha256").update(value).digest("hex");
 const secret = () => NodeCrypto.randomBytes(32).toString("base64url");
 const now = () => Date.now();
@@ -151,6 +169,14 @@ export class HubStore {
     this.addColumnIfMissing("tasks", "thread_id", "TEXT");
     this.addColumnIfMissing("tasks", "result_json", "TEXT");
     this.addColumnIfMissing("summaries", "task_id", "TEXT");
+    this.addColumnIfMissing("tasks", "contract_baseline_json", "TEXT");
+    this.addColumnIfMissing("tasks", "contract_check_json", "TEXT");
+    this.addColumnIfMissing("tasks", "agreed_contract_sha", "TEXT");
+    // A separate table, not a teams column: older hub releases insert teams positionally.
+    this.db.exec(`CREATE TABLE IF NOT EXISTS team_base_branches (
+      team_id TEXT PRIMARY KEY REFERENCES teams(id) ON DELETE CASCADE,
+      base_branch TEXT NOT NULL
+    )`);
     const storedKey = this.db.prepare("SELECT value FROM meta WHERE key='signing_key'").get() as
       | { value: string }
       | undefined;
@@ -288,7 +314,7 @@ export class HubStore {
   }
 
   private createTeamRow(name: string, repo: string, advertisedUrl: string | null = null): TeamRow {
-    const team = { id: NodeCrypto.randomUUID(), name, repo, advertisedUrl };
+    const team = { id: NodeCrypto.randomUUID(), name, repo, advertisedUrl, baseBranch: null };
     this.db
       .prepare("INSERT INTO teams (id,name,repo,created_at) VALUES (?,?,?,?)")
       .run(team.id, name, repo, now());
@@ -440,11 +466,31 @@ export class HubStore {
     }
   }
 
-  updateRepo(admin: MemberRow, repo: string) {
+  /** `baseBranch`: undefined keeps the stored branch, null resets to the remote default. */
+  updateRepo(admin: MemberRow, repo: string, baseBranch?: string | null) {
     this.requireAdmin(admin, admin.team_id);
     const trimmed = repo.trim();
     if (!trimmed || trimmed.length > 256) throw new HubError("Invalid repository", 400);
+    if (
+      typeof baseBranch === "string" &&
+      (baseBranch.length > 256 ||
+        !/^[A-Za-z0-9._/-]+$/.test(baseBranch) ||
+        baseBranch.includes("..") ||
+        baseBranch.startsWith("-") ||
+        baseBranch.startsWith("/"))
+    ) {
+      throw new HubError("Invalid base branch", 400);
+    }
     this.db.prepare("UPDATE teams SET repo=? WHERE id=?").run(trimmed, admin.team_id);
+    if (baseBranch !== undefined) {
+      this.db
+        .prepare(
+          baseBranch === null
+            ? "DELETE FROM team_base_branches WHERE team_id=?"
+            : "INSERT INTO team_base_branches (base_branch,team_id) VALUES (?,?) ON CONFLICT (team_id) DO UPDATE SET base_branch=excluded.base_branch",
+        )
+        .run(...(baseBranch === null ? [admin.team_id] : [baseBranch, admin.team_id]));
+    }
     this.db.prepare("UPDATE members SET auto_accept_json='{}' WHERE team_id=?").run(admin.team_id);
   }
 
@@ -458,8 +504,9 @@ export class HubStore {
   private getTeam(teamId: string): TeamRow {
     return this.db
       .prepare(
-        "SELECT t.id,t.name,t.repo,a.advertised_url AS advertisedUrl FROM teams t " +
-          "LEFT JOIN team_advertised_urls a ON a.team_id=t.id WHERE t.id=?",
+        "SELECT t.id,t.name,t.repo,b.base_branch AS baseBranch,a.advertised_url AS advertisedUrl FROM teams t " +
+          "LEFT JOIN team_advertised_urls a ON a.team_id=t.id " +
+          "LEFT JOIN team_base_branches b ON b.team_id=t.id WHERE t.id=?",
       )
       .get(teamId) as TeamRow;
   }
@@ -512,7 +559,7 @@ export class HubStore {
     activity: ReadonlyMap<string, TeamHubActivity> = new Map(),
     repoAccess: ReadonlyMap<string, TeamHubRepoAccess> = new Map(),
   ): TeamHubSnapshot {
-    const { id, name, repo, advertisedUrl } = this.getTeam(member.team_id);
+    const { id, name, repo, advertisedUrl, baseBranch } = this.getTeam(member.team_id);
     const members = this.db
       .prepare(
         "SELECT id,team_id,name,role,domains_json,auto_accept_json FROM members WHERE team_id=? AND revoked_at IS NULL",
@@ -542,7 +589,7 @@ export class HubStore {
       )
       .all(member.team_id) as ContractRow[];
     return {
-      team: { id, name, repo, ...(member.role === "admin" ? { advertisedUrl } : {}) },
+      team: { id, name, repo, baseBranch, ...(member.role === "admin" ? { advertisedUrl } : {}) },
       selfId: member.id,
       members: members.map((row): TeamHubMember => ({
         id: row.id,
@@ -577,6 +624,14 @@ export class HubStore {
         contract:
           row.contract_json === null ? null : (JSON.parse(row.contract_json) as TeamHubContractRef),
         contractAwaiting: row.contract_awaiting,
+        contractBaseline:
+          row.contract_baseline_json === null
+            ? null
+            : (JSON.parse(row.contract_baseline_json) as TeamHubContractBaseline),
+        contractCheck:
+          row.contract_check_json === null
+            ? null
+            : (JSON.parse(row.contract_check_json) as TeamHubContractCheck),
         createdAt: row.created_at,
       })),
       notes: notes.map((row): TeamHubNote => ({
@@ -689,7 +744,7 @@ export class HubStore {
         if (message.assigneeId) this.requireActiveMember(member.team_id, message.assigneeId);
         this.db
           .prepare(
-            "INSERT INTO tasks (id,team_id,author_id,assignee_id,text,status,contract_json,contract_awaiting,created_at) VALUES (?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO tasks (id,team_id,author_id,assignee_id,text,status,contract_json,contract_awaiting,contract_baseline_json,created_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
           )
           .run(
             id,
@@ -701,6 +756,9 @@ export class HubStore {
             message.contract === null ? null : JSON.stringify(message.contract),
             // Posting proposes the contract; the assignee agrees by accepting or revises it.
             message.contract === null ? null : "assignee",
+            message.contract?.base
+              ? JSON.stringify({ kind: "base_branch", ...message.contract.base })
+              : null,
             createdAt,
           );
         break;
@@ -775,11 +833,19 @@ export class HubStore {
         }
         this.db
           .prepare(
-            "UPDATE tasks SET contract_json=?,contract_awaiting=? WHERE id=? AND status='suggested'",
+            "UPDATE tasks SET contract_json=?,contract_awaiting=?,contract_check_json=NULL,contract_baseline_json=? WHERE id=? AND status='suggested'",
           )
           .run(
             JSON.stringify({ ...contract, sha: message.sha }),
             party === "author" ? "assignee" : "author",
+            // Later revisions compare against the last agreed commit that passed its check.
+            task.agreed_contract_sha === null
+              ? task.contract_baseline_json
+              : JSON.stringify({
+                  kind: "agreed",
+                  branch: contract.branch,
+                  sha: task.agreed_contract_sha,
+                }),
             task.id,
           );
         break;
@@ -797,9 +863,57 @@ export class HubStore {
             "UPDATE tasks SET contract_awaiting=NULL WHERE id=? AND status='suggested' AND contract_awaiting=?",
           )
           .run(task.id, party);
+        this.promoteAgreedContract(task.id);
+        break;
+      }
+      case "record_contract_check": {
+        const { task, contract } = this.contractTask(member, message.taskId);
+        const check = { ...message.check, checkedBy: member.id, checkedAt: createdAt };
+        const wouldBe = {
+          contract,
+          contractBaseline: parseJson<TeamHubContractBaseline>(task.contract_baseline_json),
+          contractCheck: check,
+        };
+        if (!isTeamHubContractCheckCurrent(wouldBe)) {
+          throw new HubError("This check is for an older contract revision", 409);
+        }
+        const stored = parseJson<TeamHubContractCheck>(task.contract_check_json);
+        if (
+          stored &&
+          stored.proposedSha === check.proposedSha &&
+          // A failed rerun never replaces a real result for the same commits.
+          (stored.status === check.status || check.status === "unavailable") &&
+          stored.baseline?.sha === check.baseline?.sha &&
+          stored.status !== "unavailable"
+        ) {
+          break;
+        }
+        this.db
+          .prepare("UPDATE tasks SET contract_check_json=? WHERE id=? AND status='suggested'")
+          .run(JSON.stringify(check), task.id);
+        this.promoteAgreedContract(task.id);
         break;
       }
     }
+  }
+
+  /** Records the contract commit as agreed once both sides agreed and its current check passes. */
+  private promoteAgreedContract(taskId: string) {
+    const row = this.db.prepare("SELECT * FROM tasks WHERE id=?").get(taskId) as
+      | TaskRow
+      | undefined;
+    if (!row || row.contract_json === null || row.contract_awaiting !== null) return;
+    if (!teamHubContractCheckAllowsStart(this.gateInput(row))) return;
+    const contract = JSON.parse(row.contract_json) as TeamHubContractRef;
+    this.db.prepare("UPDATE tasks SET agreed_contract_sha=? WHERE id=?").run(contract.sha, taskId);
+  }
+
+  private gateInput(row: TaskRow) {
+    return {
+      contract: parseJson<TeamHubContractRef>(row.contract_json),
+      contractBaseline: parseJson<TeamHubContractBaseline>(row.contract_baseline_json),
+      contractCheck: parseJson<TeamHubContractCheck>(row.contract_check_json),
+    };
   }
 
   private requireActiveMember(teamId: string, memberId: string) {
@@ -877,6 +991,7 @@ export class HubStore {
       task.contract.path.split("/").includes("..") ||
       task.contract.sha !== sha ||
       task.contractAwaiting === "author" ||
+      !teamHubContractCheckAllowsStart(task) ||
       task.autoStartAttempted ||
       !self.domains.some((glob) => matchesDomain(task.contract!.path, glob)) ||
       this.db
@@ -924,11 +1039,17 @@ export class HubStore {
     )
       throw new HubError("This task is starting automatically. Dismiss it to cancel.", 409);
     if (decision === "accepted") {
-      const awaiting = this.db
-        .prepare("SELECT contract_awaiting FROM tasks WHERE id=? AND team_id=?")
-        .get(taskId, member.team_id) as { contract_awaiting: string | null } | undefined;
-      if (awaiting?.contract_awaiting === "author") {
+      const row = this.db
+        .prepare("SELECT * FROM tasks WHERE id=? AND team_id=?")
+        .get(taskId, member.team_id) as TaskRow | undefined;
+      if (row?.contract_awaiting === "author") {
         throw new HubError("The revised contract is waiting on the task's author", 409);
+      }
+      if (row && !teamHubContractCheckAllowsStart(this.gateInput(row))) {
+        throw new HubError(
+          "The API compatibility check has not passed for this contract revision",
+          409,
+        );
       }
     }
     const result = this.db
