@@ -1103,6 +1103,7 @@ function ConnectedTeamHub({
               <HubList>
                 {pendingTasks.map((task) => {
                   const turn = teamHubTaskTurn(task, snapshot.selfId);
+                  const acceptBlocked = teamHubContractCheckView(task)?.blocksStart === true;
                   return (
                     <HubListItem
                       key={task.id}
@@ -1132,7 +1133,7 @@ function ConnectedTeamHub({
                                 busy ||
                                 state.status !== "connected" ||
                                 turn === "waiting" ||
-                                teamHubContractCheckView(task)?.blocksStart === true
+                                acceptBlocked
                               }
                               onClick={() =>
                                 void act({
@@ -1181,6 +1182,11 @@ function ConnectedTeamHub({
                           task={task}
                           disabled={state.status !== "connected"}
                         />
+                      ) : null}
+                      {turn !== "agree" && acceptBlocked ? (
+                        <p className="text-xs text-muted-foreground">
+                          Accept is unavailable until the API compatibility check passes.
+                        </p>
                       ) : null}
                       {turn === "agree" ? (
                         <p className="text-xs text-muted-foreground">
@@ -1303,7 +1309,11 @@ function ConnectedTeamHub({
                   ) : null}
                   <p className="text-xs text-muted-foreground">
                     {memberName(task.assigneeId ?? "")} ·{" "}
-                    {task.status === "done" ? "Done" : "In progress"}
+                    {task.status === "done"
+                      ? "Done"
+                      : task.status === "suggested"
+                        ? "Awaiting acceptance"
+                        : "In progress"}
                     {task.autoStarted ? " · Started automatically" : ""}
                   </p>
                   {task.status === "suggested" && task.contract !== null ? (

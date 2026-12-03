@@ -30,7 +30,7 @@ If the contract needs changes before you start, ask your agent to revise it. It 
 
 ### API compatibility check
 
-When a contract is an OpenAPI spec (YAML or JSON), CodeRelay checks whether it would break existing callers. The first proposal is compared with the spec on the team's base branch. A revision is compared with the last contract you both agreed to. Set the base branch under **Edit repository**; leave it empty to use the remote's default branch. Both teammates see the result, even if the other is offline.
+When a contract is an OpenAPI spec (YAML or JSON), CodeRelay checks whether it would break existing callers. The first proposal is compared with the spec on the team's base branch. A revision is compared with the last contract you both agreed to. An admin sets the base branch under **Edit repository**; leave it empty to use the remote's default branch. Both teammates see the result, even if the other is offline.
 
 If the base branch has no spec at that path, the result is **New API**, as long as the spec is valid. A breaking change, an invalid spec, or a check that couldn't run blocks **Accept** and automatic start until a new result passes. Agreeing to a revised contract is never blocked.
 

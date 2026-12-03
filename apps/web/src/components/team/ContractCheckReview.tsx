@@ -12,7 +12,7 @@ import type { ThreadId } from "@t3tools/contracts";
 import type { TeamHubTask } from "@t3tools/contracts/teamHub";
 import { useNavigate } from "@tanstack/react-router";
 import { AsyncResult } from "effect/unstable/reactivity";
-import { useMemo, useState } from "react";
+import { useId, useMemo, useState } from "react";
 
 import { teamHubActionCommand } from "~/state/teamHub";
 import { useAtomCommand } from "~/state/use-atom-command";
@@ -55,6 +55,7 @@ export function ContractCheckReview({
   const navigate = useNavigate();
   const [optionId, setOptionId] = useState<TeamHubContractCheckOptionId | null>(null);
   const [texts, setTexts] = useState<Partial<Record<TeamHubContractCheckOptionId, string>>>({});
+  const textId = useId();
   const [busy, setBusy] = useState(false);
   const [outcome, setOutcome] = useState<Outcome | null>(null);
 
@@ -102,7 +103,8 @@ export function ContractCheckReview({
       {view.findings.length > 0 ? (
         <ul className="max-h-48 list-disc space-y-1 overflow-y-auto pl-4">
           {view.findings.map((finding) => (
-            <li key={`${finding.code}:${finding.endpoint}:${finding.field}:${finding.location}`}>
+            // Two distinct findings always differ in where or what changed.
+            <li key={`${finding.code}|${finding.location}|${finding.field}|${finding.change}`}>
               <span className="font-mono">
                 {finding.endpoint}
                 {finding.field ? ` · ${finding.field}` : ""}
@@ -121,7 +123,7 @@ export function ContractCheckReview({
               aria-label="Resolution"
               value={selected.id}
               onValueChange={(value) => {
-                setOptionId(value as TeamHubContractCheckOptionId);
+                setOptionId(view.options.find((option) => option.id === value)?.id ?? null);
                 setOutcome(null);
               }}
             >
@@ -144,13 +146,15 @@ export function ContractCheckReview({
             <p className="text-muted-foreground">{selected.description}</p>
           )}
           {selected.input !== "none" ? (
+            <Label htmlFor={`${textId}-text`}>
+              {requiresReason ? "Why is this breaking change intentional?" : "Instructions"}
+            </Label>
+          ) : null}
+          {selected.input !== "none" ? (
             <Textarea
-              aria-label={
-                requiresReason ? "Why is this breaking change intentional?" : "Instructions"
-              }
-              placeholder={
-                requiresReason ? "Why is this breaking change intentional?" : "Instructions"
-              }
+              id={`${textId}-text`}
+              aria-invalid={requiresReason && input === null}
+              aria-describedby={requiresReason && input === null ? `${textId}-hint` : undefined}
               required={requiresReason}
               rows={3}
               value={text}
@@ -161,10 +165,20 @@ export function ContractCheckReview({
               }}
             />
           ) : null}
+          {requiresReason && input === null ? (
+            <p id={`${textId}-hint`} className="text-muted-foreground">
+              A reason is required.
+            </p>
+          ) : null}
           <Button
             size="xs"
             variant="outline"
-            disabled={busy || disabled || input === null}
+            disabled={
+              busy ||
+              disabled ||
+              input === null ||
+              (outcome?.kind === "success" && input.type !== "retry_check")
+            }
             onClick={() => void run()}
           >
             {selected.label}
