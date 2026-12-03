@@ -105,13 +105,18 @@ export function ContractCheckReview({
           {view.findings.map((finding) => (
             // Two distinct findings always differ in where or what changed.
             <li key={`${finding.code}|${finding.location}|${finding.field}|${finding.change}`}>
-              <span className="font-mono">
-                {finding.endpoint}
-                {finding.field ? ` · ${finding.field}` : ""}
-              </span>
+              {finding.endpoint || finding.field ? (
+                <span className="font-mono">
+                  {[finding.endpoint, finding.field].filter(Boolean).join(" · ")}
+                </span>
+              ) : null}
               <span className="block">{finding.change}</span>
               <span className="block text-muted-foreground">Impact: {finding.impact}</span>
-              <span className="block text-muted-foreground">Suggestion: {finding.suggestion}</span>
+              {finding.suggestion ? (
+                <span className="block text-muted-foreground">
+                  Suggestion: {finding.suggestion}
+                </span>
+              ) : null}
             </li>
           ))}
         </ul>

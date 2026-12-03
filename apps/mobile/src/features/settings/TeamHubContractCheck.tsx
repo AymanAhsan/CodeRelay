@@ -50,14 +50,21 @@ export function TeamHubContractCheck({
       <Text className="font-t3-medium">{view.title}</Text>
       <Text className="text-foreground-muted">{view.comparison}</Text>
       {view.detail !== null && <Text className="text-foreground-muted">{view.detail}</Text>}
-      {view.findings.map((finding, index) => (
-        <View key={index} className="gap-0.5">
+      {view.findings.map((finding) => (
+        <View
+          key={`${finding.code}|${finding.location}|${finding.field}|${finding.change}`}
+          className="gap-0.5"
+        >
           <Text>{finding.change}</Text>
-          <Text className="text-foreground-muted">
-            {finding.endpoint} · {finding.field}
-          </Text>
+          {finding.endpoint || finding.field ? (
+            <Text className="text-foreground-muted">
+              {[finding.endpoint, finding.field].filter(Boolean).join(" · ")}
+            </Text>
+          ) : null}
           <Text className="text-foreground-muted">Impact: {finding.impact}</Text>
-          <Text className="text-foreground-muted">Suggestion: {finding.suggestion}</Text>
+          {finding.suggestion ? (
+            <Text className="text-foreground-muted">Suggestion: {finding.suggestion}</Text>
+          ) : null}
         </View>
       ))}
       {view.options.length > 0 && (
