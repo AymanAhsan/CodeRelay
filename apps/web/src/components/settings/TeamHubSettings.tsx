@@ -12,6 +12,7 @@ import {
   teamHubTaskTurn,
   teamHubCloneRemote,
   teamHubActionErrorMessage,
+  teamHubContractCheckView,
   teamHubInviteLink,
   teamHubInviteOrigin,
   withTeamHubOrigin,
@@ -41,6 +42,7 @@ import { useEnvironmentProjectClones } from "~/state/projectClones";
 import { usePreparedConnection } from "~/state/session";
 import { teamHubActionCommand, teamHubStateAtom } from "~/state/teamHub";
 import { useAtomCommand } from "~/state/use-atom-command";
+import { ContractCheckReview } from "../team/ContractCheckReview";
 import { TEAM_HUB_INVITES_ID, type TeamHubMode } from "../team/teamHubRoute";
 import { buildThreadRouteParams } from "../../threadRoutes";
 import { Alert, AlertDescription } from "../ui/alert";
@@ -311,6 +313,7 @@ function ConnectedTeamHub({
   const [repo, setRepo] = useState("");
   const [editingRepo, setEditingRepo] = useState(false);
   const [repoDraft, setRepoDraft] = useState("");
+  const [baseBranchDraft, setBaseBranchDraft] = useState("");
   const [editingAreas, setEditingAreas] = useState(false);
   const [areasDraft, setAreasDraft] = useState("");
   const [areasSelection, setAreasSelection] = useState<ReadonlySet<string>>(new Set());
@@ -762,6 +765,7 @@ function ConnectedTeamHub({
                   disabled={busy || state.status !== "connected"}
                   onClick={() => {
                     setRepoDraft(snapshot.team.repo);
+                    setBaseBranchDraft(snapshot.team.baseBranch ?? "");
                     setEditingRepo(true);
                   }}
                 >
@@ -775,7 +779,12 @@ function ConnectedTeamHub({
                 className="space-y-2 pt-3 pb-2"
                 onSubmit={(event) => {
                   event.preventDefault();
-                  if (repoDraft.trim()) void act({ type: "updateRepo", repo: repoDraft.trim() });
+                  if (repoDraft.trim())
+                    void act({
+                      type: "updateRepo",
+                      repo: repoDraft.trim(),
+                      baseBranch: baseBranchDraft.trim() || null,
+                    });
                 }}
               >
                 <Input
@@ -787,6 +796,15 @@ function ConnectedTeamHub({
                   disabled={busy}
                   onChange={(event) => setRepoDraft(event.target.value)}
                   autoFocus
+                />
+                <Input
+                  size="sm"
+                  aria-label="Base branch"
+                  placeholder="Base branch (empty uses the remote default branch)"
+                  value={baseBranchDraft}
+                  maxLength={256}
+                  disabled={busy}
+                  onChange={(event) => setBaseBranchDraft(event.target.value)}
                 />
                 <div className="flex gap-2">
                   <Button
@@ -813,6 +831,9 @@ function ConnectedTeamHub({
             ) : (
               <div className="space-y-2 py-2">
                 <p className="font-mono text-xs break-all">{snapshot.team.repo}</p>
+                <p className="text-xs text-muted-foreground">
+                  Base branch: {snapshot.team.baseBranch ?? "remote default"}
+                </p>
                 <p className="text-xs text-muted-foreground">
                   {prepared.label}
                   {teamProject ? ` · ${teamProject.workspaceRoot}` : ""}
@@ -1107,7 +1128,12 @@ function ConnectedTeamHub({
                           <>
                             <Button
                               size="xs"
-                              disabled={busy || state.status !== "connected" || turn === "waiting"}
+                              disabled={
+                                busy ||
+                                state.status !== "connected" ||
+                                turn === "waiting" ||
+                                teamHubContractCheckView(task)?.blocksStart === true
+                              }
                               onClick={() =>
                                 void act({
                                   type: "decideTask",
@@ -1147,6 +1173,14 @@ function ConnectedTeamHub({
                         <p className="truncate font-mono text-xs text-muted-foreground">
                           Contract: {formatTeamHubContract(task.contract)}
                         </p>
+                      ) : null}
+                      {task.contract !== null ? (
+                        <ContractCheckReview
+                          key={task.contract.sha}
+                          prepared={prepared}
+                          task={task}
+                          disabled={state.status !== "connected"}
+                        />
                       ) : null}
                       {turn === "agree" ? (
                         <p className="text-xs text-muted-foreground">
@@ -1272,6 +1306,14 @@ function ConnectedTeamHub({
                     {task.status === "done" ? "Done" : "In progress"}
                     {task.autoStarted ? " · Started automatically" : ""}
                   </p>
+                  {task.status === "suggested" && task.contract !== null ? (
+                    <ContractCheckReview
+                      key={task.contract.sha}
+                      prepared={prepared}
+                      task={task}
+                      disabled={state.status !== "connected"}
+                    />
+                  ) : null}
                   {task.autoStarted &&
                   task.threadId !== null &&
                   task.assigneeId === snapshot.selfId ? (
