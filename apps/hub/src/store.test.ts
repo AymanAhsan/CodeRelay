@@ -316,7 +316,7 @@ describe("team hub store", () => {
     store.close();
     const db = new NodeSqlite.DatabaseSync(NodePath.join(dir, "hub.sqlite"));
     db.exec(
-      "ALTER TABLE members DROP COLUMN domains_json; ALTER TABLE tasks DROP COLUMN contract_json; ALTER TABLE tasks DROP COLUMN contract_awaiting; ALTER TABLE tasks DROP COLUMN thread_id; ALTER TABLE tasks DROP COLUMN result_json; ALTER TABLE summaries DROP COLUMN task_id;",
+      "ALTER TABLE members DROP COLUMN domains_json; ALTER TABLE tasks DROP COLUMN contract_json; ALTER TABLE tasks DROP COLUMN contract_awaiting; ALTER TABLE tasks DROP COLUMN thread_id; ALTER TABLE tasks DROP COLUMN result_json; ALTER TABLE summaries DROP COLUMN task_id; ALTER TABLE tasks DROP COLUMN contract_baseline_json; ALTER TABLE tasks DROP COLUMN contract_check_json; ALTER TABLE tasks DROP COLUMN agreed_contract_sha; DROP TABLE team_base_branches;",
     );
     db.close();
     const migrated = new HubStore(dir);
@@ -331,6 +331,27 @@ describe("team hub store", () => {
         result: null,
       });
       expect(snapshot.summaries[0]).toMatchObject({ description: "Old summary", taskId: null });
+      expect(snapshot.team.baseBranch).toBeNull();
+      // A contract task without a pinned base is checked and accepted, pinning the base.
+      const member = migrated.authenticate(admin.credential);
+      migrated.publish(member, {
+        type: "post_task",
+        assigneeId: null,
+        text: "Old contract",
+        contract: { branch: "c", path: "api.yaml", sha: sha("a") },
+      });
+      const old = () => migrated.snapshot(member, new Set()).tasks.find((x) => x.contract)!;
+      const base = { kind: "base_branch", branch: "main", sha: sha("1") } as const;
+      migrated.publish(member, {
+        type: "record_contract_check",
+        taskId: old().id,
+        check: checkFor(sha("a"), "compatible", base),
+      });
+      expect(old().contractBaseline).toEqual(base);
+      migrated.decideTask(member, old().id, "accepted");
+      expect(migrated.snapshot(member, new Set()).tasks.find((x) => x.contract)?.status).toBe(
+        "accepted",
+      );
     } finally {
       migrated.close();
     }
@@ -470,11 +491,39 @@ describe("contract compatibility checks", () => {
     store.close();
   });
 
+  it("promotes a check recorded after agreement and refuses checks for the old baseline", () => {
+    const { store, alice, bob, task, record } = setup();
+    store.publish(bob, { type: "agree_contract", taskId: task().id, sha: sha("a") });
+    record(bob, checkFor(sha("a"), "compatible", base));
+    store.publish(alice, { type: "revise_contract", taskId: task().id, sha: sha("b") });
+    const agreed = { kind: "agreed", branch: "contract/api", sha: sha("a") } as const;
+    expect(task().contractBaseline).toEqual(agreed);
+    expect(() => record(bob, checkFor(sha("b"), "compatible", base))).toThrow(/older contract/);
+    record(bob, checkFor(sha("b"), "compatible", agreed));
+    store.close();
+  });
+
+  it("refuses checks while an automatic start is reserved", () => {
+    const { store, alice, bob, task, record } = setup();
+    store.publish(bob, { type: "set_domains", domains: ["api/**"] });
+    store.publish(bob, {
+      type: "set_auto_accept",
+      policy: { trustedAuthorIds: [alice.id], remainingStarts: 1 },
+    });
+    store.publish(bob, { type: "agree_contract", taskId: task().id, sha: sha("a") });
+    record(bob, checkFor(sha("a"), "compatible", base));
+    expect(store.reserveAutoStart(bob, task().id, "t", sha("a"))).toBe(true);
+    expect(() => record(alice, checkFor(sha("a"), "breaking", base))).toThrow(
+      /starting automatically/,
+    );
+    store.close();
+  });
+
   it("blocks manual acceptance until the current check passes", () => {
     const { store, alice, bob, task, record } = setup();
     const blocked = /compatibility check has not passed/;
     expect(() => store.decideTask(bob, task().id, "accepted")).toThrow(blocked);
-    for (const status of ["breaking", "invalid", "unavailable"] as const) {
+    for (const status of ["unavailable", "breaking", "invalid"] as const) {
       record(bob, checkFor(sha("a"), status, base));
       expect(() => store.decideTask(bob, task().id, "accepted")).toThrow(blocked);
     }

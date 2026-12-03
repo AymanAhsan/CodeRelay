@@ -628,8 +628,9 @@ export class HubStore {
           row.contract_baseline_json === null
             ? null
             : (JSON.parse(row.contract_baseline_json) as TeamHubContractBaseline),
+        // Only open tasks need the result; it keeps finished tasks out of the snapshot.
         contractCheck:
-          row.contract_check_json === null
+          row.contract_check_json === null || row.status !== "suggested"
             ? null
             : (JSON.parse(row.contract_check_json) as TeamHubContractCheck),
         createdAt: row.created_at,
@@ -881,16 +882,24 @@ export class HubStore {
         if (
           stored &&
           stored.proposedSha === check.proposedSha &&
+          stored.status !== "unavailable" &&
           // A failed rerun never replaces a real result for the same commits.
-          (stored.status === check.status || check.status === "unavailable") &&
-          stored.baseline?.sha === check.baseline?.sha &&
-          stored.status !== "unavailable"
+          (check.status === "unavailable" ||
+            (check.status === stored.status && stored.baseline?.sha === check.baseline?.sha))
         ) {
           break;
         }
+        // Older tasks have no pinned baseline; pin the first one a check resolved so every
+        // party compares against the same commit.
+        const pinned =
+          task.contract_baseline_json === null && check.baseline !== null
+            ? JSON.stringify(check.baseline)
+            : task.contract_baseline_json;
         this.db
-          .prepare("UPDATE tasks SET contract_check_json=? WHERE id=? AND status='suggested'")
-          .run(JSON.stringify(check), task.id);
+          .prepare(
+            "UPDATE tasks SET contract_check_json=?,contract_baseline_json=? WHERE id=? AND status='suggested'",
+          )
+          .run(JSON.stringify(check), pinned, task.id);
         this.promoteAgreedContract(task.id);
         break;
       }
