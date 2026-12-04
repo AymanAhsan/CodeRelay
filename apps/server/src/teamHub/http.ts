@@ -11,6 +11,7 @@ import {
   failEnvironmentInvalidRequest,
   requireEnvironmentScope,
 } from "../auth/http.ts";
+import * as TeamHubContractCheckService from "./TeamHubContractCheckService.ts";
 import * as TeamHubDocker from "./TeamHubDocker.ts";
 import * as TeamHubNetwork from "./TeamHubNetwork.ts";
 import * as TeamHubService from "./TeamHubService.ts";
@@ -23,6 +24,7 @@ export const teamHubHttpApiLayer = HttpApiBuilder.group(
     const hub = yield* TeamHubService.TeamHubService;
     const network = yield* TeamHubNetwork.TeamHubNetwork;
     const docker = yield* TeamHubDocker.TeamHubDocker;
+    const contractChecks = yield* TeamHubContractCheckService.TeamHubContractCheckService;
     const taskDecisions = yield* TeamHubTaskDecisionService.TeamHubTaskDecisionService;
     const state = hub.state;
     return handlers
@@ -140,7 +142,7 @@ export const teamHubHttpApiLayer = HttpApiBuilder.group(
         Effect.fn("teamHub.updateRepo")(function* ({ payload }) {
           yield* requireEnvironmentScope(AuthAccessWriteScope);
           yield* hub
-            .updateRepo(payload.repo)
+            .updateRepo(payload.repo, payload.baseBranch)
             .pipe(Effect.catch(() => failEnvironmentInvalidRequest("invalid_command")));
           return yield* state;
         }),
@@ -174,6 +176,43 @@ export const teamHubHttpApiLayer = HttpApiBuilder.group(
               Effect.gen(function* () {
                 if (cause.reason === "project_missing") {
                   return yield* failEnvironmentInvalidRequest("team_hub_project_missing");
+                }
+                if (cause.reason === "contract_check_blocked") {
+                  return yield* failEnvironmentInvalidRequest("team_hub_contract_check_blocked");
+                }
+                if (
+                  cause.reason === "disconnected" ||
+                  cause.reason === "contract_pending" ||
+                  cause.reason === "task_unavailable"
+                ) {
+                  return yield* failEnvironmentInvalidRequest("invalid_command");
+                }
+                return yield* failEnvironmentInternal("internal_error", cause);
+              }),
+            ),
+          );
+        }),
+      )
+      .handle(
+        "resolveContractCheck",
+        Effect.fn("teamHub.resolveContractCheck")(function* ({ payload }) {
+          yield* requireEnvironmentScope(AuthAccessWriteScope);
+          return yield* contractChecks.resolve(payload).pipe(
+            Effect.catch((cause) =>
+              Effect.gen(function* () {
+                if (cause.reason === "project_missing") {
+                  return yield* failEnvironmentInvalidRequest("team_hub_project_missing");
+                }
+                if (cause.reason === "stale") {
+                  return yield* failEnvironmentInvalidRequest("team_hub_contract_check_stale");
+                }
+                if (
+                  cause.reason === "task_unavailable" ||
+                  cause.reason === "provider_unavailable" ||
+                  cause.reason === "thread_launch_failed" ||
+                  cause.reason === "disconnected"
+                ) {
+                  return yield* failEnvironmentInvalidRequest("invalid_command");
                 }
                 return yield* failEnvironmentInternal("internal_error", cause);
               }),

@@ -3,6 +3,7 @@ import { normalizeGitRemoteUrl } from "@t3tools/shared/git";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as ProjectService from "../../../project/ProjectService.ts";
+import * as TeamHubContractCheckService from "../../../teamHub/TeamHubContractCheckService.ts";
 import * as TeamHubDelegationService from "../../../teamHub/TeamHubDelegationService.ts";
 import * as TeamHubService from "../../../teamHub/TeamHubService.ts";
 import { readCaller, readMutationCaller, unavailable } from "../../threadAccess.ts";
@@ -111,6 +112,27 @@ export const TeamHubHandlersLive = TeamHubToolkit.toLayer({
         ),
       );
       return { sent: true };
+    }),
+  team_check_contract: ({ taskId }) =>
+    Effect.gen(function* () {
+      const { caller } = yield* readMutationCaller();
+      yield* snapshot(caller.projectId);
+      const checks = yield* TeamHubContractCheckService.TeamHubContractCheckService;
+      const check = yield* checks.checkTask(taskId).pipe(
+        Effect.mapError(
+          (error) =>
+            new OrchestratorMcpFailure({
+              code: error.reason === "hub_failed" ? "orchestration_error" : "invalid_request",
+              message: error.message,
+            }),
+        ),
+      );
+      return {
+        status: check.status,
+        findings: check.findings,
+        error: check.error,
+        note: "This compared the proposed spec with the baseline spec. It does not verify that code matches the spec; add a contract test for that.",
+      };
     }),
   team_set_domains: ({ domains }) =>
     Effect.gen(function* () {

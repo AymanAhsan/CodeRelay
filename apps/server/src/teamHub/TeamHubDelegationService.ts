@@ -12,6 +12,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import { resolveBasePin } from "./contractCheck/contractGit.ts";
 import { routeAssignee } from "./routeAssignee.ts";
 import * as TeamHubService from "./TeamHubService.ts";
 
@@ -24,6 +25,7 @@ export class TeamHubDelegationError extends Schema.TaggedError<TeamHubDelegation
       "no_assignee",
       "ambiguous_assignee",
       "contract_not_pushed",
+      "base_unresolved",
       "result_not_pushed",
       "completion_unavailable",
       "task_unavailable",
@@ -47,6 +49,8 @@ export class TeamHubDelegationError extends Schema.TaggedError<TeamHubDelegation
         return `Several teammates own ${this.path}: ${this.candidates?.join(", ")}. Pass assigneeId to pick one.`;
       case "contract_not_pushed":
         return "The contract commit is not on the remote branch yet. Push the contract branch first.";
+      case "base_unresolved":
+        return "The team's base branch could not be found on the remote, so the contract cannot be checked against it. Check the base branch in Settings → Team hub.";
       case "result_not_pushed":
         return "The result commit is not on the remote branch yet. Push the work branch first.";
       case "completion_unavailable":
@@ -144,6 +148,7 @@ const make = Effect.gen(function* () {
     const workspaceRoot = yield* projectRoot(projectId, snapshot.team.repo);
 
     let assignee = assigneeId;
+    let pinned = contract;
     if (contract !== null) {
       if (assignee === null) {
         const routed = routeAssignee(snapshot.members, snapshot.selfId, [contract.path]);
@@ -159,10 +164,17 @@ const make = Effect.gen(function* () {
       if (!(yield* isPushed(workspaceRoot, contract))) {
         return yield* new TeamHubDelegationError({ reason: "contract_not_pushed" });
       }
+      // The first proposal is compared against the base branch as it is right now.
+      const base = yield* resolveBasePin(git, workspaceRoot, snapshot.team.baseBranch ?? null).pipe(
+        Effect.mapError(
+          (cause) => new TeamHubDelegationError({ reason: "base_unresolved", cause }),
+        ),
+      );
+      pinned = { ...contract, base };
     }
 
     yield* hub
-      .publish({ type: "post_task", text, assigneeId: assignee, contract })
+      .publish({ type: "post_task", text, assigneeId: assignee, contract: pinned })
       .pipe(Effect.mapError(hubFailed));
     return { assigneeId: assignee };
   });

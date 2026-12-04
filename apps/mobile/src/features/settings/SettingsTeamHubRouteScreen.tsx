@@ -18,6 +18,7 @@ import {
   teamHubInviteOrigin,
   teamHubTaskTurn,
   teamHubCloneRemote,
+  teamHubContractCheckView,
   type TeamHubAction,
 } from "@t3tools/client-runtime/state/team-hub";
 import { createRuntimeCommand } from "@t3tools/client-runtime/state/runtime";
@@ -38,6 +39,7 @@ import { usePreparedConnection } from "../../state/session";
 import { environmentShell } from "../../state/shell";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { SettingsScreen } from "./components/SettingsScreen";
+import { TeamHubContractCheck, type ResolveContractCheck } from "./TeamHubContractCheck";
 import { useSettingsEnvironmentFilter } from "./settings-environment-filter";
 
 const teamHubStateAtom = createTeamHubStateAtomFamily(connectionAtomRuntime);
@@ -135,6 +137,7 @@ function TeamHubContent({ prepared }: { prepared: PreparedConnection }) {
   const [repo, setRepo] = useState("");
   const [editingRepo, setEditingRepo] = useState(false);
   const [repoDraft, setRepoDraft] = useState("");
+  const [baseBranchDraft, setBaseBranchDraft] = useState("");
   const [editingAreas, setEditingAreas] = useState(false);
   const [areasDraft, setAreasDraft] = useState("");
   const [invite, setInvite] = useState<TeamHubInvite | null>(null);
@@ -172,6 +175,33 @@ function TeamHubContent({ prepared }: { prepared: PreparedConnection }) {
         );
       }
     } else setError(teamHubActionErrorMessage(squashAtomCommandFailure(outcome)));
+  };
+  const resolveContractCheck: ResolveContractCheck = async (input) => {
+    const outcome = await command({
+      prepared,
+      action: { type: "resolveContractCheck", input },
+    });
+    if (!AsyncResult.isSuccess(outcome)) {
+      return {
+        ok: false,
+        message: teamHubActionErrorMessage(squashAtomCommandFailure(outcome)),
+      };
+    }
+    const threadId = "threadId" in outcome.value ? outcome.value.threadId : null;
+    if (threadId !== null) {
+      navigation.dispatch(
+        CommonActions.navigate("Thread", { environmentId: prepared.environmentId, threadId }),
+      );
+    }
+    return {
+      ok: true,
+      message:
+        input.type === "retry_check"
+          ? "Check re-run."
+          : input.type === "plan_breaking_change"
+            ? "Follow-up task posted. This handoff stays blocked."
+            : "Revision started.",
+    };
   };
   const enroll = () => {
     const parsed = parseTeamHubLink(link);
@@ -295,10 +325,30 @@ function TeamHubContent({ prepared }: { prepared: PreparedConnection }) {
                       editable={!busy}
                       className="rounded-xl bg-grouped-card p-3 text-foreground"
                     />
+                    <TextInput
+                      accessibilityLabel="Base branch"
+                      placeholder="Base branch (blank for the remote default)"
+                      value={baseBranchDraft}
+                      onChangeText={setBaseBranchDraft}
+                      maxLength={256}
+                      autoCapitalize="none"
+                      autoCorrect={false}
+                      editable={!busy}
+                      className="rounded-xl bg-grouped-card p-3 text-foreground"
+                    />
+                    <Text className="text-foreground-muted">
+                      New contract proposals are checked for API compatibility against this branch.
+                    </Text>
                     <Action
                       label="Save repository"
                       disabled={busy || state.status !== "connected" || !repoDraft.trim()}
-                      onPress={() => void act({ type: "updateRepo", repo: repoDraft.trim() })}
+                      onPress={() =>
+                        void act({
+                          type: "updateRepo",
+                          repo: repoDraft.trim(),
+                          baseBranch: baseBranchDraft.trim() || null,
+                        })
+                      }
                     />
                     <Action
                       label="Cancel"
@@ -312,6 +362,9 @@ function TeamHubContent({ prepared }: { prepared: PreparedConnection }) {
                 ) : (
                   <>
                     <Text className="text-foreground-muted">{snapshot.team.repo}</Text>
+                    <Text className="text-foreground-muted">
+                      Base branch: {snapshot.team.baseBranch ?? "remote default"}
+                    </Text>
                     <Text className="text-foreground-muted">
                       {prepared.label}
                       {teamProject ? ` · ${teamProject.workspaceRoot}` : ""}
@@ -359,6 +412,7 @@ function TeamHubContent({ prepared }: { prepared: PreparedConnection }) {
                         disabled={busy || state.status !== "connected"}
                         onPress={() => {
                           setRepoDraft(snapshot.team.repo);
+                          setBaseBranchDraft(snapshot.team.baseBranch ?? "");
                           setEditingRepo(true);
                         }}
                       />
@@ -568,6 +622,7 @@ function TeamHubContent({ prepared }: { prepared: PreparedConnection }) {
                 )}
                 {tasks.map((task) => {
                   const turn = teamHubTaskTurn(task, snapshot.selfId);
+                  const blocksStart = teamHubContractCheckView(task)?.blocksStart ?? false;
                   return (
                     <View key={task.id} className="gap-2 rounded-xl bg-grouped-card p-3">
                       <Text>{task.text}</Text>
@@ -593,6 +648,19 @@ function TeamHubContent({ prepared }: { prepared: PreparedConnection }) {
                           Waiting for {memberName(task.authorId)} to agree to the revised contract.
                         </Text>
                       )}
+                      {task.contract !== null && (
+                        <TeamHubContractCheck
+                          key={task.contract.sha}
+                          task={task}
+                          disabled={busy || state.status !== "connected"}
+                          onResolve={resolveContractCheck}
+                        />
+                      )}
+                      {turn !== "agree" && blocksStart && (
+                        <Text className="text-foreground-muted">
+                          Accept is unavailable until the compatibility check passes.
+                        </Text>
+                      )}
                       {turn === "agree" ? (
                         <View className="flex-row gap-2">
                           <Action
@@ -614,7 +682,12 @@ function TeamHubContent({ prepared }: { prepared: PreparedConnection }) {
                         <View className="flex-row gap-2">
                           <Action
                             label="Accept"
-                            disabled={busy || state.status !== "connected" || turn === "waiting"}
+                            disabled={
+                              busy ||
+                              state.status !== "connected" ||
+                              turn === "waiting" ||
+                              blocksStart
+                            }
                             onPress={() =>
                               void act({
                                 type: "decideTask",
@@ -702,9 +775,21 @@ function TeamHubContent({ prepared }: { prepared: PreparedConnection }) {
                     )}
                     <Text className="text-foreground-muted">
                       {memberName(task.assigneeId)} ·{" "}
-                      {task.status === "done" ? "Done" : "In progress"}
+                      {task.status === "done"
+                        ? "Done"
+                        : task.status === "suggested"
+                          ? "Awaiting acceptance"
+                          : "In progress"}
                       {task.autoStarted ? " · Started automatically" : ""}
                     </Text>
+                    {task.status === "suggested" && task.contract !== null && (
+                      <TeamHubContractCheck
+                        key={task.contract.sha}
+                        task={task}
+                        disabled={busy || state.status !== "connected"}
+                        onResolve={resolveContractCheck}
+                      />
+                    )}
                     {task.autoStarted &&
                       task.threadId !== null &&
                       task.assigneeId === snapshot.selfId && (

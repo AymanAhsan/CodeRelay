@@ -6,6 +6,7 @@ import {
   formatTeamHubContract,
   incomingTeamHubTasks,
   teamHubActionErrorMessage,
+  teamHubContractCheckView,
   teamHubTaskTurn,
 } from "@t3tools/client-runtime/state/team-hub";
 import type { EnvironmentId } from "@t3tools/contracts";
@@ -18,6 +19,7 @@ import { usePreparedConnection } from "~/state/session";
 import { teamHubActionCommand, teamHubStateAtom } from "~/state/teamHub";
 import { useAtomCommand } from "~/state/use-atom-command";
 import { buildThreadRouteParams } from "../../threadRoutes";
+import { ContractCheckReview } from "../team/ContractCheckReview";
 import { Button } from "../ui/button";
 
 function ConnectedIncomingTask({ prepared }: { prepared: PreparedConnection }) {
@@ -40,6 +42,9 @@ function ConnectedIncomingTask({ prepared }: { prepared: PreparedConnection }) {
     state?.snapshot?.members.find((member) => member.id === memberId)?.name ?? "Teammate";
   // The author only sees a task here when the assignee revised its contract.
   const agreeing = teamHubTaskTurn(task, state?.snapshot?.selfId ?? "") === "agree";
+  // Agreeing on a revised contract is separate from accepting, so only Accept is gated.
+  const checkView = teamHubContractCheckView(task);
+  const acceptBlocked = checkView?.blocksStart === true;
 
   const decide = async (decision: "accepted" | "dismissed" | "agreed") => {
     setBusy(true);
@@ -94,6 +99,9 @@ function ConnectedIncomingTask({ prepared }: { prepared: PreparedConnection }) {
               Contract: {formatTeamHubContract(task.contract)}
             </p>
           ) : null}
+          {task.contract !== null ? (
+            <ContractCheckReview key={task.contract.sha} prepared={prepared} task={task} />
+          ) : null}
           {agreeing ? (
             <p className="mt-1 text-xs text-muted-foreground">
               Agree so work can start, or ask your agent to revise it.
@@ -125,8 +133,12 @@ function ConnectedIncomingTask({ prepared }: { prepared: PreparedConnection }) {
             </Button>
           </div>
         ) : (
-          <div className="mt-3 flex gap-2">
-            <Button size="xs" disabled={busy || !connected} onClick={() => void decide("accepted")}>
+          <div className="mt-3 flex flex-wrap items-center gap-2">
+            <Button
+              size="xs"
+              disabled={busy || !connected || acceptBlocked}
+              onClick={() => void decide("accepted")}
+            >
               Accept
             </Button>
             <Button
@@ -137,6 +149,11 @@ function ConnectedIncomingTask({ prepared }: { prepared: PreparedConnection }) {
             >
               Dismiss
             </Button>
+            {acceptBlocked ? (
+              <p className="text-xs text-muted-foreground">
+                Accept is unavailable until the API compatibility check passes.
+              </p>
+            ) : null}
           </div>
         )}
       </section>

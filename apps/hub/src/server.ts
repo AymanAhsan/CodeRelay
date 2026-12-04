@@ -236,9 +236,13 @@ export async function createHubServer(
       if (request.method === "POST" && url.pathname === "/api/team/repo") {
         const member = authenticate(store, request);
         const input = await body(request);
-        store.updateRepo(member, string(input.repo, "repository"));
+        const baseBranch =
+          input.baseBranch === undefined || input.baseBranch === null
+            ? input.baseBranch
+            : string(input.baseBranch, "base branch");
+        const repoChanged = store.updateRepo(member, string(input.repo, "repository"), baseBranch);
         // Earlier checks were against the old repository; each server reports again.
-        for (const { id } of snapshot(member).members) repoAccess.delete(id);
+        if (repoChanged) for (const { id } of snapshot(member).members) repoAccess.delete(id);
         broadcast(member.team_id);
         return json(response, 200, { ok: true });
       }

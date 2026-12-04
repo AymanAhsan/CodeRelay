@@ -11,6 +11,7 @@ import type {
   TeamHubNetworkInput,
   TeamHubSnapshot,
   TeamHubTask,
+  TeamHubContractResolutionInput,
 } from "@t3tools/contracts/teamHub";
 import {
   matchesDomain,
@@ -110,13 +111,21 @@ export function incomingTeamHubTasks(
   ).sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
 }
 
-/** Work in progress and completed handoffs for either side of a task. */
+/**
+ * Work in progress and completed handoffs for either side of a task, plus contract tasks this
+ * member posted that are waiting on the assignee, so the sender can follow their compatibility check.
+ */
 export function delegatedTeamHubTasks(snapshot: TeamHubSnapshot | null) {
   return (
     snapshot?.tasks.filter(
       (task) =>
-        (task.status === "accepted" || task.status === "done") &&
-        (task.authorId === snapshot.selfId || task.assigneeId === snapshot.selfId),
+        ((task.status === "accepted" || task.status === "done") &&
+          (task.authorId === snapshot.selfId || task.assigneeId === snapshot.selfId)) ||
+        (task.status === "suggested" &&
+          task.authorId === snapshot.selfId &&
+          task.contract !== null &&
+          // Tasks waiting on the author already show among their incoming tasks.
+          teamHubTaskTurn(task, snapshot.selfId) === null),
     ) ?? []
   );
 }
@@ -277,14 +286,23 @@ export type TeamHubAction =
   | { readonly type: "publish"; readonly input: TeamHubClientMessage }
   | { readonly type: "invite" }
   | { readonly type: "revokeInvite"; readonly inviteId: string }
-  | { readonly type: "updateRepo"; readonly repo: string }
+  | { readonly type: "updateRepo"; readonly repo: string; readonly baseBranch?: string | null }
   | { readonly type: "updateAdvertisedUrl"; readonly url: string }
   | { readonly type: "removeMember"; readonly memberId: string }
   | {
       readonly type: "decideTask";
       readonly taskId: string;
       readonly decision: "accepted" | "dismissed";
-    };
+    }
+  | { readonly type: "resolveContractCheck"; readonly input: TeamHubContractResolutionInput };
+
+const TEAM_HUB_REQUEST_INVALID_MESSAGES: Partial<Record<string, string>> = {
+  team_hub_project_missing: "Clone the team repo and add it as a project to accept tasks.",
+  team_hub_contract_check_blocked:
+    "The API compatibility check hasn't passed for this contract revision. Resolve it before accepting.",
+  team_hub_contract_check_stale:
+    "The contract changed since this check. Review the newer revision first.",
+};
 
 export function teamHubActionErrorMessage(error: unknown): string {
   if (
@@ -293,9 +311,10 @@ export function teamHubActionErrorMessage(error: unknown): string {
     "_tag" in error &&
     error._tag === "EnvironmentRequestInvalidError" &&
     "reason" in error &&
-    error.reason === "team_hub_project_missing"
+    typeof error.reason === "string"
   ) {
-    return "Clone the team repo and add it as a project to accept tasks.";
+    const message = TEAM_HUB_REQUEST_INVALID_MESSAGES[error.reason];
+    if (message !== undefined) return message;
   }
   return error instanceof Error ? error.message : "The team hub request failed.";
 }
@@ -541,7 +560,13 @@ export const runTeamHubAction = Effect.fn("clientRuntime.teamHub.action")(functi
         ...common,
         url: (base) => makeEnvironmentHttpApiUrlBuilder(base).teamHub.updateRepo(),
         request: ({ client, headers }) =>
-          client.updateRepo({ headers, payload: { repo: action.repo } }),
+          client.updateRepo({
+            headers,
+            payload:
+              action.baseBranch === undefined
+                ? { repo: action.repo }
+                : { repo: action.repo, baseBranch: action.baseBranch },
+          }),
       });
     case "updateAdvertisedUrl":
       return yield* executeAuthenticatedEnvironmentHttpRequest({
@@ -575,5 +600,25 @@ export const runTeamHubAction = Effect.fn("clientRuntime.teamHub.action")(functi
         );
       }
       return result;
+    case "resolveContractCheck": {
+      const resolution = yield* executeAuthenticatedEnvironmentHttpRequest({
+        ...common,
+        url: (base) => makeEnvironmentHttpApiUrlBuilder(base).teamHub.resolveContractCheck(),
+        // Same as publish: a union request is overloaded on the client; the wire schema validates it.
+        request: ({ client, headers }) =>
+          client.resolveContractCheck({ headers, payload: action.input as never }),
+      });
+      // A revision thread opens like an accepted task's thread, so clients can navigate to it.
+      if (resolution.threadId !== null && synchronization) {
+        yield* waitForTeamHubThread(
+          synchronization.registry,
+          synchronization.shell,
+          resolution.threadId,
+        );
+      }
+      return resolution;
+    }
   }
 });
+
+export * from "./teamHubContractCheck.ts";

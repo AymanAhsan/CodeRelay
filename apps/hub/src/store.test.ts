@@ -6,6 +6,7 @@ import * as NodePath from "node:path";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 import { HubStore } from "./store.ts";
 import { ThreadId } from "@t3tools/contracts";
+import type { TeamHubContractCheck } from "@t3tools/contracts/teamHub";
 
 const dirs: string[] = [];
 const open = () => {
@@ -13,6 +14,22 @@ const open = () => {
   dirs.push(dir);
   return { dir, store: new HubStore(dir) };
 };
+
+const sha = (char: string) => char.repeat(40);
+const checkFor = (
+  proposedSha: string,
+  status: TeamHubContractCheck["status"] = "compatible",
+  baseline: TeamHubContractCheck["baseline"] = null,
+): TeamHubContractCheck => ({
+  status,
+  proposedSha,
+  baseline,
+  format: "openapi-yaml",
+  findings: [],
+  error: status === "invalid" || status === "unavailable" ? "failed" : null,
+  checkedBy: "ignored",
+  checkedAt: 0,
+});
 
 afterEach(() => {
   for (const dir of dirs.splice(0)) NodeFS.rmSync(dir, { recursive: true, force: true });
@@ -197,6 +214,7 @@ describe("team hub store", () => {
         id: admin.team.id,
         name: admin.team.name,
         repo: "https://github.com/example/new-repo",
+        baseBranch: null,
       });
       expect(snapshot.members).toHaveLength(2);
       expect(snapshot.notes[0]?.text).toBe("Keep this note");
@@ -298,7 +316,7 @@ describe("team hub store", () => {
     store.close();
     const db = new NodeSqlite.DatabaseSync(NodePath.join(dir, "hub.sqlite"));
     db.exec(
-      "ALTER TABLE members DROP COLUMN domains_json; ALTER TABLE tasks DROP COLUMN contract_json; ALTER TABLE tasks DROP COLUMN contract_awaiting; ALTER TABLE tasks DROP COLUMN thread_id; ALTER TABLE tasks DROP COLUMN result_json; ALTER TABLE summaries DROP COLUMN task_id;",
+      "ALTER TABLE members DROP COLUMN domains_json; ALTER TABLE tasks DROP COLUMN contract_json; ALTER TABLE tasks DROP COLUMN contract_awaiting; ALTER TABLE tasks DROP COLUMN thread_id; ALTER TABLE tasks DROP COLUMN result_json; ALTER TABLE summaries DROP COLUMN task_id; ALTER TABLE tasks DROP COLUMN contract_baseline_json; ALTER TABLE tasks DROP COLUMN contract_check_json; ALTER TABLE tasks DROP COLUMN agreed_contract_sha; DROP TABLE team_base_branches;",
     );
     db.close();
     const migrated = new HubStore(dir);
@@ -313,6 +331,27 @@ describe("team hub store", () => {
         result: null,
       });
       expect(snapshot.summaries[0]).toMatchObject({ description: "Old summary", taskId: null });
+      expect(snapshot.team.baseBranch).toBeNull();
+      // A contract task without a pinned base is checked and accepted, pinning the base.
+      const member = migrated.authenticate(admin.credential);
+      migrated.publish(member, {
+        type: "post_task",
+        assigneeId: null,
+        text: "Old contract",
+        contract: { branch: "c", path: "api.yaml", sha: sha("a") },
+      });
+      const old = () => migrated.snapshot(member, new Set()).tasks.find((x) => x.contract)!;
+      const base = { kind: "base_branch", branch: "main", sha: sha("1") } as const;
+      migrated.publish(member, {
+        type: "record_contract_check",
+        taskId: old().id,
+        check: checkFor(sha("a"), "compatible", base),
+      });
+      expect(old().contractBaseline).toEqual(base);
+      migrated.decideTask(member, old().id, "accepted");
+      expect(migrated.snapshot(member, new Set()).tasks.find((x) => x.contract)?.status).toBe(
+        "accepted",
+      );
     } finally {
       migrated.close();
     }
@@ -352,11 +391,225 @@ describe("team hub store", () => {
 
     store.publish(alice, { type: "agree_contract", taskId: task().id, sha: "b".repeat(40) });
     expect(task().contractAwaiting).toBeNull();
+    store.publish(alice, {
+      type: "record_contract_check",
+      taskId: task().id,
+      check: checkFor(sha("b"), "unsupported"),
+    });
     store.decideTask(bob, task().id, "accepted");
     expect(task()).toMatchObject({ status: "accepted", contract: { sha: "b".repeat(40) } });
     expect(() =>
       store.publish(alice, { type: "revise_contract", taskId: task().id, sha: "c".repeat(40) }),
     ).toThrow(/unavailable/);
+    store.close();
+  });
+});
+
+describe("contract compatibility checks", () => {
+  const base = { kind: "base_branch", branch: "main", sha: sha("1") } as const;
+  const setup = () => {
+    const { store } = open();
+    const alice = store.authenticate(
+      store.bootstrap(store.setupToken!, "Team", "repo", "Alice").credential,
+    );
+    const bob = store.authenticate(
+      store.join(store.createInvite(alice, alice.team_id).token, "Bob").credential,
+    );
+    store.publish(alice, {
+      type: "post_task",
+      assigneeId: bob.id,
+      text: "Build API",
+      contract: {
+        branch: "contract/api",
+        path: "api/openapi.yaml",
+        sha: sha("a"),
+        base: { branch: "main", sha: sha("1") },
+      },
+    });
+    const task = () => store.snapshot(alice, new Set()).tasks[0]!;
+    const record = (who: typeof alice, check: TeamHubContractCheck) =>
+      store.publish(who, { type: "record_contract_check", taskId: task().id, check });
+    return { store, alice, bob, task, record };
+  };
+
+  it("records a current check as the publishing member and refuses stale ones", () => {
+    const { store, alice, bob, task, record } = setup();
+    expect(task().contractBaseline).toEqual(base);
+    expect(task().contractCheck).toBeNull();
+    expect(() => record(bob, checkFor(sha("b"), "compatible", base))).toThrow(/older contract/);
+    expect(() => record(bob, checkFor(sha("a"), "compatible", { ...base, sha: sha("2") }))).toThrow(
+      /older contract/,
+    );
+    expect(() => record(bob, checkFor(sha("a"), "compatible", null))).toThrow(/older contract/);
+    record(bob, checkFor(sha("a"), "compatible", base));
+    expect(task().contractCheck).toMatchObject({ status: "compatible", checkedBy: bob.id });
+    const first = task().contractCheck!.checkedAt;
+    expect(first).toBeGreaterThan(0);
+    // Same result again is a no-op, so the first publisher stays recorded.
+    record(alice, checkFor(sha("a"), "compatible", base));
+    expect(task().contractCheck).toMatchObject({ checkedBy: bob.id, checkedAt: first });
+    // An unavailable result can be replaced by a rerun.
+    record(alice, checkFor(sha("a"), "unavailable", base));
+    expect(task().contractCheck?.status).toBe("compatible");
+    store.close();
+  });
+
+  it("replaces an unavailable result on retry", () => {
+    const { store, alice, bob, task, record } = setup();
+    record(alice, checkFor(sha("a"), "unavailable", base));
+    record(bob, checkFor(sha("a"), "new_api", base));
+    expect(task().contractCheck).toMatchObject({ status: "new_api", checkedBy: bob.id });
+    store.close();
+  });
+
+  it("clears the check on revision and moves the baseline only after agreement and a passing check", () => {
+    const { store, alice, bob, task, record } = setup();
+    // Not yet agreed by both sides: the passing check alone does not promote.
+    record(bob, checkFor(sha("a"), "compatible", base));
+    store.publish(bob, { type: "revise_contract", taskId: task().id, sha: sha("b") });
+    expect(task().contractCheck).toBeNull();
+    expect(task().contractBaseline).toEqual(base);
+    record(bob, checkFor(sha("b"), "compatible", base));
+    store.publish(alice, { type: "agree_contract", taskId: task().id, sha: sha("b") });
+    // Agreed and passing: the next revision compares against sha b.
+    store.publish(alice, { type: "revise_contract", taskId: task().id, sha: sha("c") });
+    expect(task().contractCheck).toBeNull();
+    expect(task().contractBaseline).toEqual({
+      kind: "agreed",
+      branch: "contract/api",
+      sha: sha("b"),
+    });
+    // A breaking c is never agreed, so d still compares against b.
+    record(alice, checkFor(sha("c"), "breaking", task().contractBaseline));
+    store.publish(bob, { type: "agree_contract", taskId: task().id, sha: sha("c") });
+    store.publish(bob, { type: "revise_contract", taskId: task().id, sha: sha("d") });
+    expect(task().contractBaseline).toEqual({
+      kind: "agreed",
+      branch: "contract/api",
+      sha: sha("b"),
+    });
+    store.close();
+  });
+
+  it("promotes a check recorded after agreement and refuses checks for the old baseline", () => {
+    const { store, alice, bob, task, record } = setup();
+    store.publish(bob, { type: "agree_contract", taskId: task().id, sha: sha("a") });
+    record(bob, checkFor(sha("a"), "compatible", base));
+    store.publish(alice, { type: "revise_contract", taskId: task().id, sha: sha("b") });
+    const agreed = { kind: "agreed", branch: "contract/api", sha: sha("a") } as const;
+    expect(task().contractBaseline).toEqual(agreed);
+    expect(() => record(bob, checkFor(sha("b"), "compatible", base))).toThrow(/older contract/);
+    record(bob, checkFor(sha("b"), "compatible", agreed));
+    store.close();
+  });
+
+  it("refuses checks while an automatic start is reserved", () => {
+    const { store, alice, bob, task, record } = setup();
+    store.publish(bob, { type: "set_domains", domains: ["api/**"] });
+    store.publish(bob, {
+      type: "set_auto_accept",
+      policy: { trustedAuthorIds: [alice.id], remainingStarts: 1 },
+    });
+    store.publish(bob, { type: "agree_contract", taskId: task().id, sha: sha("a") });
+    record(bob, checkFor(sha("a"), "compatible", base));
+    expect(store.reserveAutoStart(bob, task().id, "t", sha("a"))).toBe(true);
+    expect(() => record(alice, checkFor(sha("a"), "breaking", base))).toThrow(
+      /starting automatically/,
+    );
+    store.close();
+  });
+
+  it("blocks manual acceptance until the current check passes", () => {
+    const { store, alice, bob, task, record } = setup();
+    const blocked = /compatibility check has not passed/;
+    expect(() => store.decideTask(bob, task().id, "accepted")).toThrow(blocked);
+    for (const status of ["unavailable", "breaking", "invalid"] as const) {
+      record(bob, checkFor(sha("a"), status, base));
+      expect(() => store.decideTask(bob, task().id, "accepted")).toThrow(blocked);
+    }
+    record(bob, checkFor(sha("a"), "breaking", base));
+    // A revision makes the old result stale even if it was passing.
+    store.publish(bob, { type: "revise_contract", taskId: task().id, sha: sha("b") });
+    store.publish(alice, { type: "agree_contract", taskId: task().id, sha: sha("b") });
+    expect(() => store.decideTask(bob, task().id, "accepted")).toThrow(blocked);
+    store.close();
+  });
+
+  it.each(["compatible", "new_api", "unsupported"] as const)(
+    "allows acceptance when %s",
+    (status) => {
+      const { store, bob, task, record } = setup();
+      record(bob, checkFor(sha("a"), status, base));
+      store.decideTask(bob, task().id, "accepted");
+      expect(task().status).toBe("accepted");
+      store.close();
+    },
+  );
+
+  it("never gates dismissal or tasks without a contract", () => {
+    const { store, alice, bob, task } = setup();
+    const contractTaskId = task().id;
+    store.publish(alice, { type: "post_task", assigneeId: bob.id, text: "Note", contract: null });
+    const note = store.snapshot(alice, new Set()).tasks.find((t) => t.contract === null)!;
+    store.decideTask(bob, note.id, "accepted");
+    store.decideTask(bob, contractTaskId, "dismissed");
+    expect(
+      store.snapshot(alice, new Set()).tasks.find((t) => t.id === contractTaskId)?.status,
+    ).toBe("dismissed");
+    store.close();
+  });
+
+  it("does not reserve an automatic start while the check is blocked", () => {
+    const { store, alice, bob, task, record } = setup();
+    store.publish(bob, { type: "set_domains", domains: ["api/**"] });
+    store.publish(bob, {
+      type: "set_auto_accept",
+      policy: { trustedAuthorIds: [alice.id], remainingStarts: 1 },
+    });
+    store.publish(bob, { type: "agree_contract", taskId: task().id, sha: sha("a") });
+    expect(store.reserveAutoStart(bob, task().id, "t1", sha("a"))).toBe(false);
+    record(bob, checkFor(sha("a"), "unavailable", base));
+    expect(store.reserveAutoStart(bob, task().id, "t2", sha("a"))).toBe(false);
+    record(bob, checkFor(sha("a"), "compatible", base));
+    expect(store.reserveAutoStart(bob, task().id, "t3", sha("a"))).toBe(true);
+    store.close();
+  });
+
+  it("keeps a blocking result for the same commits until a revision clears it", () => {
+    const { store, bob, task, record } = setup();
+    record(bob, checkFor(sha("a"), "breaking", base));
+    record(bob, checkFor(sha("a"), "compatible", base));
+    expect(task().contractCheck?.status).toBe("breaking");
+    expect(() => store.decideTask(bob, task().id, "accepted")).toThrow(/has not passed/);
+    store.close();
+  });
+
+  it("keeps opt-ins when only the base branch changes", () => {
+    const { store, alice, bob } = setup();
+    const policy = { trustedAuthorIds: [alice.id], remainingStarts: 2 };
+    store.publish(bob, { type: "set_auto_accept", policy });
+    const remaining = () =>
+      store.snapshot(bob, new Set()).members.find((m) => m.id === bob.id)?.autoAccept;
+    expect(store.updateRepo(alice, "repo", "develop")).toBe(false);
+    expect(remaining()).toEqual(policy);
+    expect(store.updateRepo(alice, "other-repo")).toBe(true);
+    expect(remaining()?.remainingStarts).toBe(0);
+    store.close();
+  });
+
+  it("stores the team base branch, keeps it when omitted, and validates names", () => {
+    const { store, alice } = setup();
+    const baseBranch = () => store.snapshot(alice, new Set()).team.baseBranch;
+    expect(baseBranch()).toBeNull();
+    store.updateRepo(alice, "repo", "release/1.x");
+    expect(baseBranch()).toBe("release/1.x");
+    store.updateRepo(alice, "repo");
+    expect(baseBranch()).toBe("release/1.x");
+    for (const bad of ["", "-x", "/x", "a..b", "a b", "a".repeat(257)]) {
+      expect(() => store.updateRepo(alice, "repo", bad)).toThrow("Invalid base branch");
+    }
+    store.updateRepo(alice, "repo", null);
+    expect(baseBranch()).toBeNull();
     store.close();
   });
 });
@@ -383,7 +636,15 @@ describe("automatic team task allowances", () => {
         text: "Build API",
         contract: path === null ? null : { path, branch: "contract/api", sha: "a".repeat(40) },
       });
-      return store.snapshot(bob, new Set()).tasks.find((t) => !ids.has(t.id))!.id;
+      const id = store.snapshot(bob, new Set()).tasks.find((t) => !ids.has(t.id))!.id;
+      if (path !== null) {
+        store.publish(bob, {
+          type: "record_contract_check",
+          taskId: id,
+          check: checkFor(sha("a"), "compatible"),
+        });
+      }
+      return id;
     };
     const ids = new Set<string>();
     const task = (path?: string | null) => {
@@ -414,6 +675,12 @@ describe("automatic team task allowances", () => {
     expect(store.reserveAutoStart(bob, valid, "pending", "a".repeat(40))).toBe(false);
     store.publish(alice, { type: "agree_contract", taskId: valid, sha: "b".repeat(40) });
     expect(store.reserveAutoStart(bob, valid, "stale", "a".repeat(40))).toBe(false);
+    expect(store.reserveAutoStart(bob, valid, "unchecked", "b".repeat(40))).toBe(false);
+    store.publish(bob, {
+      type: "record_contract_check",
+      taskId: valid,
+      check: checkFor(sha("b"), "compatible"),
+    });
     expect(store.reserveAutoStart(bob, valid, "agreed", "b".repeat(40))).toBe(true);
     expect(() =>
       store.publish(alice, { type: "revise_contract", taskId: valid, sha: "c".repeat(40) }),

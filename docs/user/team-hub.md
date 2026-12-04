@@ -28,6 +28,21 @@ Under **Your areas** in the Team hub panel, list the repository paths you own, s
 
 If the contract needs changes before you start, ask your agent to revise it. It pushes the new version to the same branch and proposes that commit instead. The teammate who posted the task then sees an **Agree** button, or can have their agent revise it back. You can accept only once both of you agreed to the same commit, so the thread always starts from a contract you both approved. Tasks normally need the teammate to accept them.
 
+### API compatibility check
+
+When a contract is an OpenAPI spec (YAML or JSON), CodeRelay checks whether it would break existing callers. The first proposal is compared with the spec on the team's base branch. A revision is compared with the last contract you both agreed to. An admin sets the base branch under **Edit repository**; leave it empty to use the remote's default branch. Both teammates see the result, even if the other is offline.
+
+If the base branch has no spec at that path, the result is **New API**, as long as the spec is valid. A breaking change, an invalid spec, or a check that couldn't run blocks **Accept** and automatic start until a new result passes. Agreeing to a revised contract is never blocked.
+
+Choose an action on the result. None of them accepts the task or starts its agent.
+
+- **Propose a compatible revision** asks the contract owner's agent to push a revised spec that keeps callers working. The check runs again on the new commit.
+- **Plan an intentional breaking change** opens a follow-up task to plan a versioned API or a coordinated migration. Give a reason. The handoff stays blocked.
+- **Give custom instructions** or **Request a correction** sends your own guidance for a revision, such as fixing an invalid spec.
+- **Retry check** runs the check again for the same commits.
+
+Specs in other formats, or in an OpenAPI version the check can't read, show **Compatibility check unavailable** and follow the usual review. Moving a checked spec to a format or version the check can't read counts as a breaking change, because callers can no longer be verified. The check compares two specs. It doesn't verify that the finished implementation matches the spec, so keep a separate contract test for that.
+
 ### Handing off a prompt before you send it
 
 On web and desktop, when you send a plain prompt in the team's repository and it names a teammate's areas, for example a path they own or a word like `api` from `apps/api/**`, the composer asks whether to hand it off. Choose **Keep it with my agent** to send it as usual, or **Hand off to a teammate** and pick who takes it. Teammates whose areas match come first; offline teammates are listed too and see the task when they reconnect. Select **×** to go back to editing. Prompts that already ask for a handoff go to your agent, which uses the team tools. Prompts with attachments or added context always send to your own agent, and handed-off text is limited to 2,000 characters.

@@ -1,30 +1,25 @@
 import {
   CommandId,
-  DEFAULT_MODEL_BY_PROVIDER,
   DEFAULT_PROVIDER_INTERACTION_MODE,
-  isProviderAvailable,
-  type ModelSelection,
+  isTeamHubContractCheckCurrent,
+  teamHubContractCheckAllowsStart,
+  type TeamHubContractCheckStatus,
   type TeamHubTask,
   type ThreadId,
 } from "@t3tools/contracts";
-import { normalizeGitRemoteUrl } from "@t3tools/shared/git";
-import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import * as Context from "effect/Context";
 import * as Crypto from "effect/Crypto";
-import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as Semaphore from "effect/Semaphore";
-import * as ProjectService from "../project/ProjectService.ts";
 import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
-import * as ProviderRegistry from "../provider/Services/ProviderRegistry.ts";
-import * as ServerSettings from "../serverSettings.ts";
+import * as TeamHubContractCheckService from "./TeamHubContractCheckService.ts";
 import * as TeamHubService from "./TeamHubService.ts";
+import { makeTeamProjectResolver } from "./teamProject.ts";
 
 export class TeamHubTaskDecisionError extends Schema.TaggedError<TeamHubTaskDecisionError>()(
   "TeamHubTaskDecisionError",
@@ -33,6 +28,7 @@ export class TeamHubTaskDecisionError extends Schema.TaggedError<TeamHubTaskDeci
       "disconnected",
       "task_unavailable",
       "contract_pending",
+      "contract_check_blocked",
       "project_missing",
       "provider_unavailable",
       "project_lookup_failed",
@@ -40,11 +36,15 @@ export class TeamHubTaskDecisionError extends Schema.TaggedError<TeamHubTaskDeci
       "hub_failed",
       "cleanup_failed",
     ]),
+    /** For `contract_check_blocked`: the status that blocks the task. */
+    status: Schema.optional(Schema.String),
     cause: Schema.optional(Schema.Defect()),
   },
 ) {
   override get message(): string {
     switch (this.reason) {
+      case "contract_check_blocked":
+        return blockedMessage(this.status as TeamHubContractCheckStatus | undefined);
       case "project_missing":
         return "Clone the team repo and add it as a project to accept tasks.";
       case "disconnected":
@@ -60,6 +60,19 @@ export class TeamHubTaskDecisionError extends Schema.TaggedError<TeamHubTaskDeci
       default:
         return "Could not accept the suggested task.";
     }
+  }
+}
+
+function blockedMessage(status: TeamHubContractCheckStatus | undefined): string {
+  switch (status) {
+    case "breaking":
+      return "The proposed contract breaks the current API. Revise it or plan the breaking change before accepting.";
+    case "invalid":
+      return "The contract file is not a valid spec. Correct it before accepting.";
+    case "unavailable":
+      return "The compatibility check could not run. Retry it before accepting.";
+    default:
+      return "The compatibility check has not completed for this contract. Try again in a moment.";
   }
 }
 
@@ -89,6 +102,7 @@ export function taskPrompt(task: TeamHubTask, author: string): string {
       `Contract: ${contract.path} on branch ${contract.branch} at ${contract.sha}.`,
       `Fetch it first (git fetch origin ${contract.branch}) and treat that file at that commit as the source of truth for names, parameters, and responses.`,
       `If it needs to change, push a revision to ${contract.branch} and post a contract change instead of diverging from it.`,
+      "The compatibility check compared the proposed spec with the existing one. It does not verify that code matches the spec, so add a contract test that does.",
     );
   }
   return lines.join("\n");
@@ -96,11 +110,10 @@ export function taskPrompt(task: TeamHubTask, author: string): string {
 
 const make = Effect.gen(function* () {
   const hub = yield* TeamHubService.TeamHubService;
-  const projects = yield* ProjectService.ProjectService;
   const threads = yield* ThreadManagement.ThreadManagementService;
   const launch = yield* ThreadLaunch.ThreadLaunchService;
-  const settings = yield* ServerSettings.ServerSettingsService;
-  const providerRegistry = yield* ProviderRegistry.ProviderRegistry;
+  const checks = yield* TeamHubContractCheckService.TeamHubContractCheckService;
+  const { resolve: resolveProject } = yield* makeTeamProjectResolver;
   const decisionLock = yield* Semaphore.make(1);
   const randomUUID = (yield* Crypto.Crypto).randomUUIDv4;
 
@@ -144,84 +157,32 @@ const make = Effect.gen(function* () {
       return yield* new TeamHubTaskDecisionError({ reason: "contract_pending" });
     }
 
-    const canonicalKey = normalizeGitRemoteUrl(snapshot.team.repo);
-    // Listed shells carry only cached identities; await the missing ones so a fresh clone matches.
-    const shells = yield* projects.listShells().pipe(
-      Effect.flatMap((listed) =>
-        Effect.forEach(
-          listed,
-          (shell) =>
-            shell.repositoryIdentity
-              ? Effect.succeed(shell)
-              : projects
-                  .getShell(shell.id, { resolveRepositoryIdentity: true })
-                  .pipe(Effect.map(Option.getOrElse(() => shell))),
-          { concurrency: 4 },
-        ),
-      ),
-      Effect.mapError(
-        (cause) => new TeamHubTaskDecisionError({ reason: "project_lookup_failed", cause }),
-      ),
-    );
-    const matches = shells.filter(
-      (project) => project.repositoryIdentity?.canonicalKey === canonicalKey,
-    );
-    if (matches.length === 0) {
-      return yield* new TeamHubTaskDecisionError({ reason: "project_missing" });
-    }
-    let project = matches[0]!;
-    if (matches.length > 1) {
-      const threadSnapshot = yield* threads
-        .getShellSnapshot()
-        .pipe(
-          Effect.mapError(
-            (cause) => new TeamHubTaskDecisionError({ reason: "project_lookup_failed", cause }),
-          ),
-        );
-      const lastThreadUse = new Map<string, number>();
-      for (const thread of threadSnapshot.threads) {
-        const usedAt = DateTime.toEpochMillis(thread.updatedAt);
-        lastThreadUse.set(
-          thread.projectId,
-          Math.max(lastThreadUse.get(thread.projectId) ?? 0, usedAt),
-        );
+    if (task.contract !== null && !teamHubContractCheckAllowsStart(task)) {
+      // Run the check now when none is current, so accepting never waits on the background watcher.
+      const check = isTeamHubContractCheckCurrent(task)
+        ? task.contractCheck!
+        : yield* checks
+            .checkTask(taskId)
+            .pipe(
+              Effect.mapError(
+                (cause) =>
+                  new TeamHubTaskDecisionError({ reason: "contract_check_blocked", cause }),
+              ),
+            );
+      if (!teamHubContractCheckAllowsStart({ ...task, contractCheck: check })) {
+        return yield* new TeamHubTaskDecisionError({
+          reason: "contract_check_blocked",
+          status: check.status,
+        });
       }
-      const lastUsedAt = (candidate: (typeof matches)[number]) =>
-        lastThreadUse.get(candidate.id) ?? Date.parse(candidate.updatedAt);
-      project = matches.toSorted(
-        (left, right) => lastUsedAt(right) - lastUsedAt(left) || left.id.localeCompare(right.id),
-      )[0]!;
     }
 
-    const currentSettings = yield* settings.getSettings.pipe(
+    const target = yield* resolveProject(snapshot.team.repo).pipe(
       Effect.mapError(
-        (cause) => new TeamHubTaskDecisionError({ reason: "project_lookup_failed", cause }),
+        (error) => new TeamHubTaskDecisionError({ reason: error.reason, cause: error.cause }),
       ),
     );
-    const resolved = resolveProjectSettings(currentSettings, project.id, project).settings;
-    let modelSelection: ModelSelection | null = resolved.defaultModelSelection;
-    if (modelSelection === null) {
-      const providers = yield* providerRegistry.getProviders;
-      const provider = providers.find(
-        (candidate) =>
-          candidate.enabled &&
-          candidate.installed &&
-          candidate.status !== "error" &&
-          candidate.status !== "disabled" &&
-          candidate.auth.status !== "unauthenticated" &&
-          isProviderAvailable(candidate),
-      );
-      const model =
-        provider &&
-        (provider.models.find((candidate) => candidate.isDefault && !candidate.isCustom)?.slug ??
-          provider.models.find((candidate) => !candidate.isCustom)?.slug ??
-          provider.models[0]?.slug ??
-          DEFAULT_MODEL_BY_PROVIDER[provider.driver]);
-      if (!provider || !model) {
-        return yield* new TeamHubTaskDecisionError({ reason: "provider_unavailable" });
-      }
-      modelSelection = { instanceId: provider.instanceId, model };
-    }
+    const { project, modelSelection } = target;
 
     const author =
       snapshot.members.find((member) => member.id === task.authorId)?.name ?? "a teammate";
@@ -246,7 +207,7 @@ const make = Effect.gen(function* () {
         projectId: project.id,
         title: task.text.slice(0, 80),
         modelSelection,
-        runtimeMode: resolved.defaultRuntimeMode,
+        runtimeMode: target.runtimeMode,
         interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
         workspaceStrategy: { type: "root" },
         initialMessage: {
@@ -306,6 +267,7 @@ const make = Effect.gen(function* () {
                 task.assigneeId !== snapshot.selfId ||
                 task.autoStartAttempted ||
                 !task.contract ||
+                !teamHubContractCheckAllowsStart(task) ||
                 task.contractAwaiting === "author" ||
                 !policy.trustedAuthorIds.includes(task.authorId)
               )

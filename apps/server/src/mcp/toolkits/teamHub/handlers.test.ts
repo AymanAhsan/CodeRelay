@@ -14,6 +14,7 @@ import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
 import * as ProjectService from "../../../project/ProjectService.ts";
 import * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
+import * as TeamHubContractCheckService from "../../../teamHub/TeamHubContractCheckService.ts";
 import * as TeamHubDelegationService from "../../../teamHub/TeamHubDelegationService.ts";
 import * as TeamHubService from "../../../teamHub/TeamHubService.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
@@ -33,6 +34,7 @@ const invokeInbox = (
     const providerInstanceId = ProviderInstanceId.make("codex");
     const dependencies = Layer.mergeAll(
       Layer.mock(TeamHubDelegationService.TeamHubDelegationService)({}),
+      Layer.mock(TeamHubContractCheckService.TeamHubContractCheckService)({}),
       Layer.succeed(McpInvocationContext.McpInvocationContext, {
         environmentId: EnvironmentId.make("environment"),
         threadId,

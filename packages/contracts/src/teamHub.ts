@@ -3,7 +3,7 @@ import { ThreadId } from "./baseSchemas.ts";
 
 import { PortSchema } from "./baseSchemas.ts";
 
-export const TEAM_HUB_PROTOCOL_VERSION = 8;
+export const TEAM_HUB_PROTOCOL_VERSION = 9;
 
 const Text = Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(256));
 const Id = Schema.String.check(Schema.isPattern(/^[a-f0-9-]{36}$/));
@@ -105,13 +105,104 @@ export type TeamHubSummary = typeof TeamHubSummary.Type;
 
 const Sha = Schema.String.check(Schema.isPattern(/^[0-9a-f]{40}$/));
 
+/** A branch resolved and pinned to one commit, so every check compares against the same tree. */
+export const TeamHubPinnedBranch = Schema.Struct({
+  branch: Text,
+  sha: Sha,
+});
+export type TeamHubPinnedBranch = typeof TeamHubPinnedBranch.Type;
+
 /** Points at the contract file both sides build against, pinned to a pushed commit. */
 export const TeamHubContractRef = Schema.Struct({
   branch: Text,
   path: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(512)),
   sha: Sha,
+  /**
+   * The team's base branch, pinned when the task was posted. The compatibility check compares
+   * the first proposal against the spec at this commit. Absent on tasks from older servers.
+   */
+  base: Schema.optionalKey(TeamHubPinnedBranch),
 });
 export type TeamHubContractRef = typeof TeamHubContractRef.Type;
+
+// Results ride in the team snapshot that is rebroadcast on every change; keep them small.
+const CheckText = Schema.String.check(Schema.isMaxLength(500));
+
+/** One way the proposed spec can break a caller written against the baseline spec. */
+export const TeamHubContractCheckFinding = Schema.Struct({
+  /** The checker's classification code, e.g. `response.body.scope.add`. */
+  code: Schema.String.check(Schema.isMaxLength(128)),
+  /** `GET /users/{id}`, or null when the change is not tied to one operation. */
+  endpoint: Schema.NullOr(Schema.String.check(Schema.isMaxLength(512))),
+  /** The affected field or parameter, e.g. `userId`, when one can be named. */
+  field: Schema.NullOr(Schema.String.check(Schema.isMaxLength(256))),
+  /** Where in the spec, e.g. `paths./users/{id}.get.responses.200.content.application/json.schema`. */
+  location: Schema.String.check(Schema.isMaxLength(500)),
+  /** What changed, in plain language. */
+  change: CheckText,
+  /** How an existing caller could break. */
+  impact: CheckText,
+  /** A compatible alternative tailored to this finding, e.g. keep `userId` and add `id`. */
+  suggestion: Schema.NullOr(CheckText),
+});
+export type TeamHubContractCheckFinding = typeof TeamHubContractCheckFinding.Type;
+
+/**
+ * - `compatible`: no breaking change against the baseline spec.
+ * - `new_api`: the baseline has no spec at that path; the proposed spec is valid.
+ * - `breaking`: see `findings`.
+ * - `invalid`: a spec is malformed; see `error`.
+ * - `unavailable`: the check could not run (git, network, checker failure); see `error`.
+ * - `unsupported`: not an OpenAPI YAML or JSON file. The existing review flow applies.
+ */
+export const TeamHubContractCheckStatus = Schema.Literals([
+  "compatible",
+  "new_api",
+  "breaking",
+  "invalid",
+  "unavailable",
+  "unsupported",
+]);
+export type TeamHubContractCheckStatus = typeof TeamHubContractCheckStatus.Type;
+
+/** Statuses that let a contract task be accepted, manually or automatically. */
+export const TEAM_HUB_CONTRACT_CHECK_PASSING: ReadonlyArray<TeamHubContractCheckStatus> = [
+  "compatible",
+  "new_api",
+  "unsupported",
+];
+
+/**
+ * What a contract proposal is compared against. The hub sets it: the pinned base branch for the
+ * first proposal, and the last agreed commit (one both sides agreed to and that passed the check)
+ * for each later revision.
+ */
+export const TeamHubContractBaseline = Schema.Struct({
+  kind: Schema.Literals(["base_branch", "agreed"]),
+  branch: Text,
+  sha: Sha,
+});
+export type TeamHubContractBaseline = typeof TeamHubContractBaseline.Type;
+
+/**
+ * The result of comparing two specs, bound to both commits. It says nothing about whether an
+ * implementation conforms to the spec; that needs a separate contract test.
+ */
+export const TeamHubContractCheck = Schema.Struct({
+  status: TeamHubContractCheckStatus,
+  /** Must equal the task's current `contract.sha`, or the result is stale. */
+  proposedSha: Sha,
+  /** The baseline compared against. Null only when it could not be resolved (`unavailable`). */
+  baseline: Schema.NullOr(TeamHubContractBaseline),
+  format: Schema.NullOr(Schema.Literals(["openapi-yaml", "openapi-json"])),
+  findings: Schema.Array(TeamHubContractCheckFinding).check(Schema.isMaxLength(20)),
+  /** The validation error for `invalid`, or the cause for `unavailable`. */
+  error: Schema.NullOr(CheckText),
+  /** Set by the hub from the publishing member. */
+  checkedBy: Id,
+  checkedAt: Schema.Number,
+});
+export type TeamHubContractCheck = typeof TeamHubContractCheck.Type;
 
 /** The two sides of a contract task: the teammate who posted it and the one it went to. */
 export const TeamHubContractParty = Schema.Literals(["author", "assignee"]);
@@ -124,6 +215,31 @@ export const TeamHubTaskResult = Schema.Struct({
   description: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(1000)),
 });
 export type TeamHubTaskResult = typeof TeamHubTaskResult.Type;
+
+type ContractCheckTask = {
+  readonly contract: TeamHubContractRef | null;
+  readonly contractBaseline?: TeamHubContractBaseline | null | undefined;
+  readonly contractCheck?: TeamHubContractCheck | null | undefined;
+};
+
+/** True when the check result is for the task's current contract commit and baseline commit. */
+export function isTeamHubContractCheckCurrent(task: ContractCheckTask): boolean {
+  const { contract, contractCheck: check } = task;
+  if (!contract || !check || check.proposedSha !== contract.sha) return false;
+  const expected = task.contractBaseline ?? null;
+  // Tasks posted by older servers have no pinned base; accept the base the check resolved.
+  if (expected === null) return check.baseline === null || check.baseline.kind === "base_branch";
+  return check.baseline?.sha === expected.sha && check.baseline.kind === expected.kind;
+}
+
+/** Whether a task's contract lets it start. Tasks without a contract are never gated. */
+export function teamHubContractCheckAllowsStart(task: ContractCheckTask): boolean {
+  if (task.contract === null) return true;
+  return (
+    isTeamHubContractCheckCurrent(task) &&
+    TEAM_HUB_CONTRACT_CHECK_PASSING.includes(task.contractCheck!.status)
+  );
+}
 
 export const TeamHubTask = Schema.Struct({
   id: Id,
@@ -141,6 +257,10 @@ export const TeamHubTask = Schema.Struct({
    * (or there is no contract). The assignee can only accept while it is not `author`.
    */
   contractAwaiting: Schema.NullOr(TeamHubContractParty),
+  /** What the current contract commit must be compared against. See `TeamHubContractBaseline`. */
+  contractBaseline: Schema.optionalKey(Schema.NullOr(TeamHubContractBaseline)),
+  /** The latest compatibility check. Cleared by a revision; stale unless it matches both commits. */
+  contractCheck: Schema.optionalKey(Schema.NullOr(TeamHubContractCheck)),
   createdAt: Schema.Number,
 });
 export type TeamHubTask = typeof TeamHubTask.Type;
@@ -174,6 +294,8 @@ export const TeamHubSnapshot = Schema.Struct({
     id: Id,
     name: Text,
     repo: Text,
+    /** The branch first contract proposals are checked against. Null means the remote default. */
+    baseBranch: Schema.optionalKey(Schema.NullOr(Text)),
     /** Visible to admins on supported hubs. A null value means the admin can set it. */
     advertisedUrl: Schema.optionalKey(Schema.NullOr(Text)),
   }),
@@ -384,7 +506,11 @@ export const TeamHubInviteRecord = Schema.Struct({
 export type TeamHubInviteRecord = typeof TeamHubInviteRecord.Type;
 export const TeamHubRevokeInviteInput = Schema.Struct({ inviteId: Id });
 
-export const TeamHubUpdateRepoInput = Schema.Struct({ repo: Text });
+export const TeamHubUpdateRepoInput = Schema.Struct({
+  repo: Text,
+  /** Omit to keep the current base branch; null resets it to the remote default branch. */
+  baseBranch: Schema.optionalKey(Schema.NullOr(Text)),
+});
 export const TeamHubUpdateAdvertisedUrlInput = Schema.Struct({ url: Text });
 
 export const TeamHubSetDomainsInput = Schema.Struct({ domains: TeamHubDomains });
@@ -478,6 +604,59 @@ export const TeamHubSetRepoAccess = Schema.Struct({
   access: TeamHubRepoAccess,
 });
 
+/**
+ * Records a compatibility check for a suggested contract task. Only the task's author or assignee
+ * may record one, and the hub refuses a result whose commits do not match the task's current
+ * contract and baseline. The hub overwrites `checkedBy` and `checkedAt`.
+ */
+export const TeamHubRecordContractCheck = Schema.Struct({
+  type: Schema.Literal("record_contract_check"),
+  taskId: Id,
+  check: TeamHubContractCheck,
+});
+export type TeamHubRecordContractCheck = typeof TeamHubRecordContractCheck.Type;
+
+/**
+ * A teammate's response to a failed compatibility check. None of these accepts the task or starts
+ * its agent. `proposedSha` guards against acting on a result a newer revision replaced.
+ *
+ * - `revise`: launches the contract owner's agent (the caller's own environment) with the findings,
+ *   both commits, and `instructions`, asking it to push a revised spec through `revise_contract`.
+ *   `mode` records which choice the teammate made: the recommended compatible revision, their own
+ *   instructions, or a correction of a malformed spec.
+ * - `plan_breaking_change`: posts a follow-up task (no contract) to plan a versioned API or a
+ *   coordinated migration. The handoff stays blocked.
+ * - `retry_check`: runs the check again for the current commits.
+ */
+export const TeamHubContractResolutionInput = Schema.Union([
+  Schema.Struct({
+    type: Schema.Literal("revise"),
+    taskId: Id,
+    proposedSha: Sha,
+    mode: Schema.Literals(["compatible", "custom", "correction"]),
+    instructions: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(4000)),
+  }),
+  Schema.Struct({
+    type: Schema.Literal("plan_breaking_change"),
+    taskId: Id,
+    proposedSha: Sha,
+    reason: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(2000)),
+  }),
+  Schema.Struct({
+    type: Schema.Literal("retry_check"),
+    taskId: Id,
+  }),
+]);
+export type TeamHubContractResolutionInput = typeof TeamHubContractResolutionInput.Type;
+
+export const TeamHubContractResolutionResult = Schema.Struct({
+  /** The revision thread started by `revise`. */
+  threadId: Schema.NullOr(ThreadId),
+  /** The check recorded by `retry_check`. */
+  check: Schema.NullOr(TeamHubContractCheck),
+});
+export type TeamHubContractResolutionResult = typeof TeamHubContractResolutionResult.Type;
+
 export const TeamHubCompleteTask = Schema.Struct({
   type: Schema.Literal("complete_task"),
   taskId: Id,
@@ -518,6 +697,7 @@ export const TeamHubClientMessage = Schema.Union([
   TeamHubSetAutoAccept,
   TeamHubReviseContract,
   TeamHubAgreeContract,
+  TeamHubRecordContractCheck,
   TeamHubCompleteTask,
   TeamHubReopenTask,
   TeamHubReassignTask,
