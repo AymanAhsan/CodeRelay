@@ -33,6 +33,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import * as TeamHubDocker from "./TeamHubDocker.ts";
 
 const CREDENTIAL_NAME = "team-hub-membership";
+const RESYNC_TIMEOUT_MS = 5_000;
 const ACTIVE_BOOTSTRAP_NAME = "team-hub-pending-bootstrap";
 const BOOTSTRAP_RECORD_PREFIX = "team-hub-bootstrap-";
 const BOOTSTRAP_RECORD_KEY = /^team-hub-bootstrap-[0-9a-f]{64}$/;
@@ -170,7 +171,7 @@ const make = Effect.gen(function* () {
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   let reconnectAttempt = 0;
   let lastSeq: number | null = null;
-  let resyncPending = false;
+  let resyncTimer: ReturnType<typeof setTimeout> | null = null;
   let stopped = false;
   // Resent after every hello, so the hub learns it again after a reconnect or a hub restart.
   let activity: TeamHubActivity | null = null;
@@ -191,13 +192,19 @@ const make = Effect.gen(function* () {
     );
   };
 
+  const clearResyncTimer = () => {
+    if (resyncTimer !== null) clearTimeout(resyncTimer);
+    resyncTimer = null;
+  };
+
   const disconnect = () => {
     if (reconnectTimer) clearTimeout(reconnectTimer);
     reconnectTimer = null;
     lastSeq = null;
-    resyncPending = false;
-    socket?.close();
+    clearResyncTimer();
+    const current = socket;
     socket = null;
+    current?.close();
     setState({ ...state, status: "disconnected", snapshot: null });
   };
 
@@ -221,15 +228,17 @@ const make = Effect.gen(function* () {
     current.addEventListener("open", () => {
       if (socket !== current) return;
       lastSeq = null;
-      resyncPending = false;
       current.send(JSON.stringify({ type: "hello", credential, deltas: true }));
       sendActivity();
       sendRepoAccess();
     });
     const requestResync = () => {
       lastSeq = null;
-      if (resyncPending || current.readyState !== WebSocket.OPEN) return;
-      resyncPending = true;
+      if (resyncTimer !== null || current.readyState !== WebSocket.OPEN) return;
+      resyncTimer = setTimeout(() => {
+        if (socket === current) connect();
+      }, RESYNC_TIMEOUT_MS);
+      setState({ ...state, status: "connecting", snapshot: null, error: null });
       current.send(JSON.stringify({ type: "resync" }));
     };
     current.addEventListener("message", (event) => {
@@ -245,7 +254,7 @@ const make = Effect.gen(function* () {
         ) {
           const decoded = decodeSnapshot(message.snapshot);
           reconnectAttempt = 0;
-          resyncPending = false;
+          clearResyncTimer();
           lastSeq = "seq" in message && typeof message.seq === "number" ? message.seq : null;
           setState({
             ...state,
@@ -294,7 +303,7 @@ const make = Effect.gen(function* () {
     current.addEventListener("close", (event) => {
       if (socket !== current) return;
       lastSeq = null;
-      resyncPending = false;
+      clearResyncTimer();
       socket = null;
       setState({
         ...state,

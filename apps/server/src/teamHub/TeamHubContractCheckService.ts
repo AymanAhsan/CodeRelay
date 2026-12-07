@@ -2,6 +2,7 @@ import {
   CommandId,
   DEFAULT_PROVIDER_INTERACTION_MODE,
   isTeamHubContractCheckCurrent,
+  type ProjectId,
   TEAM_HUB_TASK_TEXT_MAX_LENGTH,
   type TeamHubContractBaseline,
   type TeamHubContractCheck,
@@ -198,7 +199,7 @@ const make = Effect.gen(function* () {
   const run = Effect.fn("TeamHubContractCheckService.run")(function* (
     taskId: string,
     force: boolean,
-    batchProjects?: Map<string, string>,
+    batchProjects?: Map<string, ProjectId>,
   ) {
     const snapshot = yield* connected();
     const { task, contract } = yield* partyTask(snapshot, taskId);
@@ -215,12 +216,12 @@ const make = Effect.gen(function* () {
       return cached;
     }
 
-    let cwd = batchProjects?.get(snapshot.team.repo);
-    if (cwd === undefined) {
-      cwd = (yield* findProject(snapshot.team.repo).pipe(Effect.mapError(projectFailed)))
-        .workspaceRoot;
-      batchProjects?.set(snapshot.team.repo, cwd);
-    }
+    const repo = snapshot.team.repo;
+    const project = yield* findProject(repo, batchProjects?.get(repo)).pipe(
+      Effect.mapError(projectFailed),
+    );
+    batchProjects?.set(repo, project.id);
+    const cwd = project.workspaceRoot;
 
     const unavailable = (baseline: TeamHubContractBaseline | null, error: string) => ({
       status: "unavailable" as const,
@@ -412,7 +413,7 @@ const make = Effect.gen(function* () {
           for (const key of recorded.keys()) {
             if (!liveCommits.has(commitOf(key))) recorded.delete(key);
           }
-          const batchProjects = new Map<string, string>();
+          const batchProjects = new Map<string, ProjectId>();
           for (const task of snapshot.tasks) {
             if (
               task.status !== "suggested" ||
