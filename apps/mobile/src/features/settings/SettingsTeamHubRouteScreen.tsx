@@ -13,7 +13,12 @@ import {
   readTeamHubInvites,
   createTeamHubStateAtomFamily,
   runTeamHubAction,
+  agreeTeamHubContractAction,
+  interpretTeamHubActionSuccess,
   teamHubActionErrorMessage,
+  teamHubMemberNameMap,
+  toggleTeamHubAutoAcceptAction,
+  toggleTeamHubTrustAction,
   teamHubInviteLink,
   teamHubInviteOrigin,
   teamHubTaskTurn,
@@ -150,27 +155,17 @@ function TeamHubContent({ prepared }: { prepared: PreparedConnection }) {
     const outcome = await command({ prepared, action });
     setBusy(false);
     if (AsyncResult.isSuccess(outcome)) {
-      if (
-        action.type === "bootstrap" ||
-        action.type === "retryBootstrap" ||
-        action.type === "join"
-      ) {
-        setLink("");
-      }
-      if (action.type === "updateRepo") setEditingRepo(false);
-      if (action.type === "updateAdvertisedUrl") setAddressDraft(null);
-      if (action.type === "publish" && action.input.type === "set_domains") setEditingAreas(false);
-      if (action.type === "invite") setInvite(outcome.value as TeamHubInvite);
-      if (
-        action.type === "decideTask" &&
-        action.decision === "accepted" &&
-        "threadId" in outcome.value &&
-        outcome.value.threadId !== null
-      ) {
+      const next = interpretTeamHubActionSuccess(action, outcome.value);
+      if (next.clearLink) setLink("");
+      if (next.closeRepoEditor) setEditingRepo(false);
+      if (next.clearAddressDraft) setAddressDraft(null);
+      if (next.closeAreasEditor) setEditingAreas(false);
+      if (next.invite !== null) setInvite(next.invite);
+      if (next.openThreadId !== null) {
         navigation.dispatch(
           CommonActions.navigate("Thread", {
             environmentId: prepared.environmentId,
-            threadId: outcome.value.threadId,
+            threadId: next.openThreadId,
           }),
         );
       }
@@ -230,15 +225,26 @@ function TeamHubContent({ prepared }: { prepared: PreparedConnection }) {
   const inviteLink =
     state.url === null || invite === null ? null : teamHubInviteLink(state.url, invite);
   const nextAddress = addressDraft === null ? null : normalizeTeamHubAdvertisedUrl(addressDraft);
-  const teamProject = snapshot
-    ? findTeamHubProject(snapshot.team.repo, prepared.environmentId, projects, clones)
-    : undefined;
-  const cloneRemote = snapshot ? teamHubCloneRemote(snapshot.team.repo) : null;
+  const teamProject = useMemo(
+    () =>
+      snapshot
+        ? findTeamHubProject(snapshot.team.repo, prepared.environmentId, projects, clones)
+        : undefined,
+    [snapshot, prepared.environmentId, projects, clones],
+  );
+  const cloneRemote = useMemo(
+    () => (snapshot ? teamHubCloneRemote(snapshot.team.repo) : null),
+    [snapshot],
+  );
   const cloneDirectory = getCloneDirectoryName(cloneRemote);
-  const self = snapshot?.members.find((member) => member.id === snapshot.selfId);
-  const tasks = incomingTeamHubTasks(snapshot, { includeWaiting: true });
+  const self = useMemo(
+    () => snapshot?.members.find((member) => member.id === snapshot.selfId),
+    [snapshot],
+  );
+  const tasks = useMemo(() => incomingTeamHubTasks(snapshot, { includeWaiting: true }), [snapshot]);
+  const memberNames = useMemo(() => teamHubMemberNameMap(snapshot), [snapshot]);
   const memberName = (memberId: string | null) =>
-    snapshot?.members.find((member) => member.id === memberId)?.name ?? "Teammate";
+    (memberId === null ? undefined : memberNames.get(memberId)) ?? "Teammate";
   return (
     <View className="gap-4">
       {state.url === null ? (
@@ -510,18 +516,7 @@ function TeamHubContent({ prepared }: { prepared: PreparedConnection }) {
                     ((self?.autoAccept?.remainingStarts ?? 0) === 0 &&
                       !self?.autoAccept?.trustedAuthorIds.length)
                   }
-                  onPress={() =>
-                    void act({
-                      type: "publish",
-                      input: {
-                        type: "set_auto_accept",
-                        policy: {
-                          trustedAuthorIds: self?.autoAccept?.trustedAuthorIds ?? [],
-                          remainingStarts: (self?.autoAccept?.remainingStarts ?? 0) > 0 ? 0 : 3,
-                        },
-                      },
-                    })
-                  }
+                  onPress={() => void act(toggleTeamHubAutoAcceptAction(self))}
                 />
                 <Text className="text-foreground-muted">
                   Turning off leaves existing threads running. Changing trust turns off the
@@ -537,20 +532,7 @@ function TeamHubContent({ prepared }: { prepared: PreparedConnection }) {
                         key={member.id}
                         label={(selected ? "Remove trust: " : "Trust: ") + member.name}
                         disabled={busy || state.status !== "connected"}
-                        onPress={() =>
-                          void act({
-                            type: "publish",
-                            input: {
-                              type: "set_auto_accept",
-                              policy: {
-                                remainingStarts: 0,
-                                trustedAuthorIds: selected
-                                  ? trusted.filter((id) => id !== member.id)
-                                  : [...trusted, member.id],
-                              },
-                            },
-                          })
-                        }
+                        onPress={() => void act(toggleTeamHubTrustAction(self, member.id))}
                       />
                     );
                   })}
@@ -622,7 +604,8 @@ function TeamHubContent({ prepared }: { prepared: PreparedConnection }) {
                 )}
                 {tasks.map((task) => {
                   const turn = teamHubTaskTurn(task, snapshot.selfId);
-                  const blocksStart = teamHubContractCheckView(task)?.blocksStart ?? false;
+                  const checkView = teamHubContractCheckView(task);
+                  const blocksStart = checkView?.blocksStart ?? false;
                   return (
                     <View key={task.id} className="gap-2 rounded-xl bg-grouped-card p-3">
                       <Text>{task.text}</Text>
@@ -652,6 +635,7 @@ function TeamHubContent({ prepared }: { prepared: PreparedConnection }) {
                         <TeamHubContractCheck
                           key={task.contract.sha}
                           task={task}
+                          view={checkView}
                           disabled={busy || state.status !== "connected"}
                           onResolve={resolveContractCheck}
                         />
@@ -666,16 +650,7 @@ function TeamHubContent({ prepared }: { prepared: PreparedConnection }) {
                           <Action
                             label="Agree"
                             disabled={busy || state.status !== "connected"}
-                            onPress={() =>
-                              void act({
-                                type: "publish",
-                                input: {
-                                  type: "agree_contract",
-                                  taskId: task.id,
-                                  sha: task.contract?.sha ?? "",
-                                },
-                              })
-                            }
+                            onPress={() => void act(agreeTeamHubContractAction(task))}
                           />
                         </View>
                       ) : (

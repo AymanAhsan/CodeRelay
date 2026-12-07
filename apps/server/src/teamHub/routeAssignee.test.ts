@@ -1,6 +1,7 @@
 import type { TeamHubMember } from "@t3tools/contracts";
+import { matchesDomain } from "@t3tools/contracts/teamHub";
 import { describe, expect, it } from "vite-plus/test";
-import { matchesDomain, routeAssignee } from "./routeAssignee.ts";
+import { routeAssignee } from "./routeAssignee.ts";
 
 const member = (id: string, domains: string[]): TeamHubMember => ({
   id,

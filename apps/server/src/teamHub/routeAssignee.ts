@@ -1,7 +1,6 @@
 import type { TeamHubMember } from "@t3tools/contracts";
 
 import { matchesDomain } from "@t3tools/contracts/teamHub";
-export { matchesDomain } from "@t3tools/contracts/teamHub";
 
 /**
  * Picks the one teammate whose domains own every given path. Returns no

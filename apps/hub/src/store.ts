@@ -129,6 +129,7 @@ export class HubStore {
         id TEXT PRIMARY KEY, team_id TEXT NOT NULL REFERENCES teams(id),
         expires_at INTEGER NOT NULL, used_at INTEGER, revoked_at INTEGER
       );
+      CREATE INDEX IF NOT EXISTS invites_team ON invites(team_id);
       CREATE TABLE IF NOT EXISTS summaries (
         id TEXT PRIMARY KEY, team_id TEXT NOT NULL REFERENCES teams(id),
         member_id TEXT NOT NULL REFERENCES members(id), branch TEXT NOT NULL,
@@ -205,6 +206,18 @@ export class HubStore {
 
   close() {
     this.db.close();
+  }
+
+  private inTransaction<T>(fn: () => T): T {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const result = fn();
+      this.db.exec("COMMIT");
+      return result;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
   }
 
   private addColumnIfMissing(table: string, column: string, definition: string) {
@@ -324,24 +337,18 @@ export class HubStore {
 
   createTeam(admin: MemberRow, name: string, repo: string) {
     if (admin.role !== "admin") throw new HubError("Admin required", 403);
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
+    return this.inTransaction(() => {
       const team = this.createTeamRow(name, repo);
       const member = this.createMember(team.id, admin.name, "admin");
-      this.db.exec("COMMIT");
       return { team, ...member };
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
-    }
+    });
   }
 
   deleteTeam(admin: MemberRow, teamId: string): { empty: boolean } {
     if (admin.role !== "admin" || admin.team_id !== teamId) {
       throw new HubError("Team owner required", 403);
     }
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
+    return this.inTransaction(() => {
       for (const table of [
         "claims",
         "contract_changes",
@@ -356,12 +363,8 @@ export class HubStore {
       this.db.prepare("DELETE FROM teams WHERE id=?").run(teamId);
       const empty = !this.db.prepare("SELECT 1 FROM teams LIMIT 1").get();
       if (empty) this.db.exec("DELETE FROM meta WHERE key IN ('signing_key','setup_hash')");
-      this.db.exec("COMMIT");
       return { empty };
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
-    }
+    });
   }
 
   private createMember(
@@ -386,6 +389,20 @@ export class HubStore {
       .get(hash(credential)) as MemberRow | undefined;
     if (!member) throw new HubError("Invalid credential", 401);
     return member;
+  }
+
+  assertActiveMember(memberId: string): void {
+    const active = this.db
+      .prepare("SELECT 1 FROM members WHERE id=? AND revoked_at IS NULL")
+      .get(memberId);
+    if (!active) throw new HubError("Invalid credential", 401);
+  }
+
+  listActiveMemberIds(teamId: string): string[] {
+    const rows = this.db
+      .prepare("SELECT id FROM members WHERE team_id=? AND revoked_at IS NULL")
+      .all(teamId) as { id: string }[];
+    return rows.map((row) => row.id);
   }
 
   createInvite(admin: MemberRow, teamId: string, lifetimeMs = 86_400_000) {
@@ -449,8 +466,7 @@ export class HubStore {
     ) {
       throw new HubError("Invite expired", 403);
     }
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
+    return this.inTransaction(() => {
       const used = this.db
         .prepare(
           "UPDATE invites SET used_at=? WHERE id=? AND team_id=? AND expires_at=? AND used_at IS NULL AND revoked_at IS NULL AND expires_at>?",
@@ -458,12 +474,8 @@ export class HubStore {
         .run(now(), decoded.id, decoded.teamId, decoded.expiresAt, now());
       if (!used.changes) throw new HubError("Invite used, expired, or revoked", 403);
       const member = this.createMember(decoded.teamId, displayName, "member");
-      this.db.exec("COMMIT");
       return { teamId: decoded.teamId, ...member };
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
-    }
+    });
   }
 
   /** `baseBranch`: undefined keeps the stored branch, null resets to the remote default. */
@@ -543,61 +555,61 @@ export class HubStore {
     }
   }
 
-  private memberAutoAccept(
-    row: MemberListRow,
-    members: ReadonlyArray<MemberListRow>,
-  ): TeamHubAutoAccept {
+  private memberAutoAccept(row: MemberListRow, memberIds: ReadonlySet<string>): TeamHubAutoAccept {
     const saved = JSON.parse(row.auto_accept_json) as Partial<TeamHubAutoAccept>;
     return {
       remainingStarts: saved.remainingStarts ?? 0,
       trustedAuthorIds: (saved.trustedAuthorIds ?? []).filter(
-        (id) => id !== row.id && members.some((member) => member.id === id),
+        (id) => id !== row.id && memberIds.has(id),
       ),
     };
   }
 
   /**
-   * `onlineIds`, `activity` and `repoAccess` are live presence the server holds in memory, keyed
-   * by member.
+   * Builds the recipient-independent portion of a team snapshot once per broadcast so the server
+   * can reuse queries and JSON serialization across all connected members of the same team.
    */
-  snapshot(
-    member: MemberRow,
+  teamSnapshotShared(
+    teamId: string,
     onlineIds: ReadonlySet<string>,
     activity: ReadonlyMap<string, TeamHubActivity> = new Map(),
     repoAccess: ReadonlyMap<string, TeamHubRepoAccess> = new Map(),
-  ): TeamHubSnapshot {
-    const { id, name, repo, advertisedUrl, baseBranch } = this.getTeam(member.team_id);
+  ) {
+    const { id, name, repo, advertisedUrl, baseBranch } = this.getTeam(teamId);
     const members = this.db
       .prepare(
         "SELECT id,team_id,name,role,domains_json,auto_accept_json FROM members WHERE team_id=? AND revoked_at IS NULL",
       )
-      .all(member.team_id) as MemberListRow[];
+      .all(teamId) as MemberListRow[];
+    const memberIds = new Set(members.map((row) => row.id));
     const summaries = this.db
       .prepare(
         "SELECT id,member_id,task_id,branch,files_json,description,created_at FROM summaries WHERE team_id=? ORDER BY created_at DESC LIMIT 50",
       )
-      .all(member.team_id) as SummaryRow[];
+      .all(teamId) as SummaryRow[];
     const tasks = this.db
-      .prepare("SELECT * FROM tasks WHERE team_id=? ORDER BY created_at DESC LIMIT 100")
-      .all(member.team_id) as TaskRow[];
+      .prepare(
+        "SELECT id,author_id,assignee_id,text,status,thread_id,auto_start_attempted,auto_started,result_json,contract_json,contract_awaiting,contract_baseline_json," +
+          "CASE WHEN status='suggested' THEN contract_check_json ELSE NULL END AS contract_check_json,created_at " +
+          "FROM tasks WHERE team_id=? ORDER BY created_at DESC LIMIT 100",
+      )
+      .all(teamId) as TaskRow[];
     const notes = this.db
       .prepare(
         "SELECT id,member_id,text,created_at FROM notes WHERE team_id=? ORDER BY created_at DESC LIMIT 100",
       )
-      .all(member.team_id) as NoteRow[];
+      .all(teamId) as NoteRow[];
     const claims = this.db
       .prepare(
         "SELECT path,member_id,expires_at FROM claims WHERE team_id=? AND expires_at>? ORDER BY path",
       )
-      .all(member.team_id, now()) as ClaimRow[];
+      .all(teamId, now()) as ClaimRow[];
     const changes = this.db
       .prepare(
         "SELECT id,member_id,description,paths_json,created_at FROM contract_changes WHERE team_id=? ORDER BY created_at DESC LIMIT 50",
       )
-      .all(member.team_id) as ContractRow[];
-    return {
-      team: { id, name, repo, baseBranch, ...(member.role === "admin" ? { advertisedUrl } : {}) },
-      selfId: member.id,
+      .all(teamId) as ContractRow[];
+    const body = {
       members: members.map((row): TeamHubMember => ({
         id: row.id,
         name: row.name,
@@ -606,7 +618,7 @@ export class HubStore {
         domains: JSON.parse(row.domains_json) as string[],
         activity: activity.get(row.id) ?? IDLE_ACTIVITY,
         repoAccess: repoAccess.get(row.id) ?? "unknown",
-        autoAccept: this.memberAutoAccept(row, members),
+        autoAccept: this.memberAutoAccept(row, memberIds),
       })),
       summaries: summaries.map((row): TeamHubSummary => ({
         id: row.id,
@@ -661,9 +673,35 @@ export class HubStore {
         createdAt: row.created_at,
       })),
     };
+    return { team: { id, name, repo, baseBranch }, advertisedUrl, body };
   }
 
-  publish(member: MemberRow, message: Exclude<TeamHubClientMessage, { type: "set_activity" }>) {
+  /**
+   * `onlineIds`, `activity` and `repoAccess` are live presence the server holds in memory, keyed
+   * by member.
+   */
+  snapshot(
+    member: MemberRow,
+    onlineIds: ReadonlySet<string>,
+    activity: ReadonlyMap<string, TeamHubActivity> = new Map(),
+    repoAccess: ReadonlyMap<string, TeamHubRepoAccess> = new Map(),
+  ): TeamHubSnapshot {
+    const shared = this.teamSnapshotShared(member.team_id, onlineIds, activity, repoAccess);
+    return {
+      team:
+        member.role === "admin"
+          ? { ...shared.team, advertisedUrl: shared.advertisedUrl }
+          : shared.team,
+      selfId: member.id,
+      ...shared.body,
+    };
+  }
+
+  /** Returns whether the publish mutated persisted team state (false skips redundant broadcasts). */
+  publish(
+    member: MemberRow,
+    message: Exclude<TeamHubClientMessage, { type: "set_activity" }>,
+  ): boolean {
     const createdAt = now();
     const id = NodeCrypto.randomUUID();
     switch (message.type) {
@@ -688,8 +726,7 @@ export class HubStore {
         const task = this.assignedTask(member, message.taskId);
         if (task.status !== "accepted")
           throw new HubError("Only accepted tasks can be completed", 409);
-        this.db.exec("BEGIN IMMEDIATE");
-        try {
+        this.inTransaction(() => {
           this.db
             .prepare("UPDATE tasks SET status='done',result_json=? WHERE id=?")
             .run(JSON.stringify(message.result), task.id);
@@ -707,11 +744,7 @@ export class HubStore {
               createdAt,
               task.id,
             );
-          this.db.exec("COMMIT");
-        } catch (error) {
-          this.db.exec("ROLLBACK");
-          throw error;
-        }
+        });
         break;
       }
       case "reopen_task": {
@@ -776,8 +809,7 @@ export class HubStore {
           .run(id, member.team_id, member.id, message.text, createdAt);
         break;
       case "claim_files":
-        this.db.exec("BEGIN IMMEDIATE");
-        try {
+        this.inTransaction(() => {
           for (const path of new Set(message.paths)) {
             const prior = this.db
               .prepare("SELECT member_id,expires_at FROM claims WHERE team_id=? AND path=?")
@@ -791,19 +823,22 @@ export class HubStore {
               )
               .run(member.team_id, path, member.id, createdAt + 3_600_000);
           }
-          this.db.exec("COMMIT");
-        } catch (error) {
-          this.db.exec("ROLLBACK");
-          throw error;
-        }
+        });
         break;
-      case "release_files":
-        for (const path of new Set(message.paths)) {
-          this.db
-            .prepare("DELETE FROM claims WHERE team_id=? AND path=? AND member_id=?")
-            .run(member.team_id, path, member.id);
-        }
-        break;
+      case "release_files": {
+        const paths = new Set(message.paths);
+        if (paths.size === 0) return false;
+        const del = this.db.prepare(
+          "DELETE FROM claims WHERE team_id=? AND path=? AND member_id=?",
+        );
+        return this.inTransaction(() => {
+          let deleted = 0;
+          for (const path of paths) {
+            deleted += Number(del.run(member.team_id, path, member.id).changes);
+          }
+          return deleted > 0;
+        });
+      }
       case "post_contract_change":
         this.db
           .prepare("INSERT INTO contract_changes VALUES (?,?,?,?,?,?)")
@@ -817,12 +852,8 @@ export class HubStore {
           );
         break;
       case "set_auto_accept": {
-        const members = this.snapshot(member, new Set()).members;
-        if (
-          message.policy.trustedAuthorIds.some(
-            (id) => id === member.id || !members.some((m) => m.id === id),
-          )
-        )
+        const memberIds = new Set(this.listActiveMemberIds(member.team_id));
+        if (message.policy.trustedAuthorIds.some((id) => id === member.id || !memberIds.has(id)))
           throw new HubError("Choose current teammates to trust", 400);
         this.db
           .prepare("UPDATE members SET auto_accept_json=? WHERE id=?")
@@ -898,7 +929,7 @@ export class HubStore {
                 stored.status === "breaking" ||
                 stored.status === "invalid")))
         ) {
-          break;
+          return false;
         }
         // Older tasks have no pinned baseline; pin the first one a check resolved so every
         // party compares against the same commit.
@@ -915,6 +946,7 @@ export class HubStore {
         break;
       }
     }
+    return true;
   }
 
   /** Records the contract commit as agreed once both sides agreed and its current check passes. */
@@ -975,15 +1007,7 @@ export class HubStore {
 
   /** Reserve before launch; failures spend allowance too and are never retried automatically. */
   reserveAutoStart(member: MemberRow, taskId: string, token: string, sha: string): boolean {
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
-      const reserved = this.reserveAutoStartInTransaction(member, taskId, token, sha);
-      this.db.exec("COMMIT");
-      return reserved;
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
-    }
+    return this.inTransaction(() => this.reserveAutoStartInTransaction(member, taskId, token, sha));
   }
 
   private reserveAutoStartInTransaction(
@@ -992,28 +1016,45 @@ export class HubStore {
     token: string,
     sha: string,
   ): boolean {
-    const snapshot = this.snapshot(member, new Set());
-    const self = snapshot.members.find((m) => m.id === member.id)!;
-    const policy = self.autoAccept;
-    const task = snapshot.tasks.find((t) => t.id === taskId);
+    const selfRow = this.db
+      .prepare(
+        "SELECT id,team_id,name,role,domains_json,auto_accept_json FROM members WHERE id=? AND team_id=? AND revoked_at IS NULL",
+      )
+      .get(member.id, member.team_id) as MemberListRow | undefined;
+    if (!selfRow) return false;
+    const memberIds = new Set(this.listActiveMemberIds(member.team_id));
+    const policy = this.memberAutoAccept(selfRow, memberIds);
+    if (policy.remainingStarts <= 0) return false;
+    const row = this.db
+      .prepare(
+        "SELECT * FROM (SELECT * FROM tasks WHERE team_id=? ORDER BY created_at DESC LIMIT 100) WHERE id=?",
+      )
+      .get(member.team_id, taskId) as TaskRow | undefined;
     if (
-      !policy ||
-      policy.remainingStarts <= 0 ||
-      !task ||
-      task.status !== "suggested" ||
-      task.assigneeId !== member.id ||
-      task.authorId === member.id ||
-      !policy.trustedAuthorIds.includes(task.authorId) ||
-      !snapshot.members.some((m) => m.id === task.authorId) ||
-      !task.contract ||
-      task.contract.path.startsWith("/") ||
-      task.contract.path.includes("\\") ||
-      task.contract.path.split("/").includes("..") ||
-      task.contract.sha !== sha ||
-      task.contractAwaiting === "author" ||
-      !teamHubContractCheckAllowsStart(task) ||
-      task.autoStartAttempted ||
-      !self.domains.some((glob) => matchesDomain(task.contract!.path, glob)) ||
+      !row ||
+      row.status !== "suggested" ||
+      row.assignee_id !== member.id ||
+      row.author_id === member.id ||
+      row.auto_start_attempted === 1 ||
+      row.contract_awaiting === "author" ||
+      row.contract_json === null ||
+      !policy.trustedAuthorIds.includes(row.author_id) ||
+      !memberIds.has(row.author_id)
+    )
+      return false;
+    const contract = JSON.parse(row.contract_json) as TeamHubContractRef;
+    const domains = JSON.parse(selfRow.domains_json) as string[];
+    if (
+      contract.path.startsWith("/") ||
+      contract.path.includes("\\") ||
+      contract.path.split("/").includes("..") ||
+      contract.sha !== sha ||
+      !teamHubContractCheckAllowsStart({
+        contract,
+        contractBaseline: parseJson<TeamHubContractBaseline>(row.contract_baseline_json),
+        contractCheck: parseJson<TeamHubContractCheck>(row.contract_check_json),
+      }) ||
+      !domains.some((glob) => matchesDomain(contract.path, glob)) ||
       this.db
         .prepare(
           "SELECT 1 FROM tasks WHERE team_id=? AND assignee_id=? AND (auto_start_token IS NOT NULL OR (status='accepted' AND auto_started=1))",

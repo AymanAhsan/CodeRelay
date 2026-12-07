@@ -2,9 +2,10 @@ import {
   teamHubContractCheckView,
   teamHubContractResolutionInput,
   type TeamHubContractCheckOptionId,
+  type TeamHubContractCheckView,
 } from "@t3tools/client-runtime/state/team-hub";
 import type { TeamHubContractResolutionInput, TeamHubTask } from "@t3tools/contracts/teamHub";
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { Pressable, TextInput, View } from "react-native";
 
 import { AppText as Text } from "../../components/AppText";
@@ -17,14 +18,19 @@ export type ResolveContractCheck = (
 /** Compatibility check result for a contract task, with resolution actions. */
 export function TeamHubContractCheck({
   task,
+  view: providedView,
   disabled,
   onResolve,
 }: {
   task: TeamHubTask;
+  view?: TeamHubContractCheckView | null;
   disabled: boolean;
   onResolve: ResolveContractCheck;
 }) {
-  const view = teamHubContractCheckView(task);
+  const view = useMemo(
+    () => (providedView !== undefined ? providedView : teamHubContractCheckView(task)),
+    [providedView, task],
+  );
   const [selected, setSelected] = useState<TeamHubContractCheckOptionId | null>(null);
   const [texts, setTexts] = useState<Partial<Record<TeamHubContractCheckOptionId, string>>>({});
   const [pending, setPending] = useState(false);

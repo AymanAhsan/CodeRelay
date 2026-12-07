@@ -7,6 +7,7 @@ import {
   teamHubContractResolutionInput,
   type TeamHubContractCheckOptionId,
   type TeamHubContractCheckState,
+  type TeamHubContractCheckView,
 } from "@t3tools/client-runtime/state/team-hub";
 import type { ThreadId } from "@t3tools/contracts";
 import type { TeamHubTask } from "@t3tools/contracts/teamHub";
@@ -44,13 +45,18 @@ type Outcome =
 export function ContractCheckReview({
   prepared,
   task,
+  view: providedView,
   disabled = false,
 }: {
   prepared: PreparedConnection;
   task: TeamHubTask;
+  view?: TeamHubContractCheckView | null;
   disabled?: boolean;
 }) {
-  const view = useMemo(() => teamHubContractCheckView(task), [task]);
+  const view = useMemo(
+    () => (providedView !== undefined ? providedView : teamHubContractCheckView(task)),
+    [providedView, task],
+  );
   const command = useAtomCommand(teamHubActionCommand, { reportFailure: false });
   const navigate = useNavigate();
   const [optionId, setOptionId] = useState<TeamHubContractCheckOptionId | null>(null);

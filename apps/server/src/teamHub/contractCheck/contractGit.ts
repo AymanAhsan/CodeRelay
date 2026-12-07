@@ -6,9 +6,9 @@ import * as GitVcsDriver from "../../vcs/GitVcsDriver.ts";
  * Specs are parsed, validated and diffed synchronously on the server's event loop, so a large
  * one would stall every client. Real API specs are far below this.
  */
-export const MAX_SPEC_BYTES = 1024 * 1024;
+const MAX_SPEC_BYTES = 1024 * 1024;
 
-export class ContractGitError extends Schema.TaggedError<ContractGitError>()("ContractGitError", {
+class ContractGitError extends Schema.TaggedError<ContractGitError>()("ContractGitError", {
   reason: Schema.Literals(["base_unresolved", "commit_missing", "read_failed"]),
   detail: Schema.optional(Schema.String),
   cause: Schema.optional(Schema.Defect()),

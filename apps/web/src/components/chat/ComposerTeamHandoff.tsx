@@ -9,7 +9,7 @@ import type { EnvironmentId } from "@t3tools/contracts";
 import { UsersIcon } from "lucide-react";
 import * as Option from "effect/Option";
 import { AsyncResult } from "effect/unstable/reactivity";
-import { useEffect, useImperativeHandle, useState, type Ref } from "react";
+import { useEffect, useImperativeHandle, useRef, useState, type Ref } from "react";
 
 import { cn } from "~/lib/utils";
 import { usePreparedConnection } from "~/state/session";
@@ -132,9 +132,15 @@ export function ComposerTeamHandoff({
             select: () => void handOff(candidate.member.id, candidate.member.name),
           }));
 
+  const optionsRef = useRef(options);
+  useEffect(() => {
+    optionsRef.current = options;
+  }, [options]);
+  const hasOptions = options.length > 0;
+
   // Number keys pick options while focus is outside editable fields, like agent questions.
   useEffect(() => {
-    if (options.length === 0 || busy) return;
+    if (!hasOptions || busy) return;
     const handler = (event: KeyboardEvent) => {
       if (event.metaKey || event.ctrlKey || event.altKey) return;
       const target = event.target;
@@ -145,14 +151,14 @@ export function ComposerTeamHandoff({
           target.closest('[contenteditable]:not([contenteditable="false"])'))
       )
         return;
-      const option = options[Number.parseInt(event.key, 10) - 1];
+      const option = optionsRef.current[Number.parseInt(event.key, 10) - 1];
       if (!option) return;
       event.preventDefault();
       option.select();
     };
     document.addEventListener("keydown", handler);
     return () => document.removeEventListener("keydown", handler);
-  }, [busy, options]);
+  }, [busy, hasOptions]);
 
   if (offer === null) return null;
 

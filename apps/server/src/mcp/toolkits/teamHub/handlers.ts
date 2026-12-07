@@ -40,14 +40,20 @@ const snapshot = (projectId: ProjectId) =>
         message: "The calling project does not match the team repository.",
       });
     }
-    return state.snapshot;
+    return {
+      snapshot: state.snapshot,
+      resolvedRepository: {
+        workspaceRoot: project.value.workspaceRoot,
+        repoCanonicalKey: project.value.repositoryIdentity.canonicalKey,
+      },
+    };
   });
 
 export const TeamHubHandlersLive = TeamHubToolkit.toLayer({
   team_inbox: () =>
     Effect.gen(function* () {
       const { caller } = yield* readCaller();
-      const current = yield* snapshot(caller.projectId);
+      const { snapshot: current } = yield* snapshot(caller.projectId);
       const isAdmin = current.members.some(
         (member) => member.id === current.selfId && member.role === "admin",
       );
@@ -66,7 +72,7 @@ export const TeamHubHandlersLive = TeamHubToolkit.toLayer({
   team_post: ({ text, kind, assigneeId, contract }) =>
     Effect.gen(function* () {
       const { caller } = yield* readMutationCaller();
-      yield* snapshot(caller.projectId);
+      const { resolvedRepository } = yield* snapshot(caller.projectId);
       if (kind === "note") {
         if (contract !== undefined) {
           return yield* new OrchestratorMcpFailure({
@@ -85,6 +91,7 @@ export const TeamHubHandlersLive = TeamHubToolkit.toLayer({
           text,
           assigneeId: assigneeId ?? null,
           contract: contract ?? null,
+          resolvedRepository,
         })
         .pipe(
           Effect.mapError(
@@ -100,17 +107,19 @@ export const TeamHubHandlersLive = TeamHubToolkit.toLayer({
   team_review_contract: ({ taskId, decision, sha }) =>
     Effect.gen(function* () {
       const { caller } = yield* readMutationCaller();
-      yield* snapshot(caller.projectId);
+      const { resolvedRepository } = yield* snapshot(caller.projectId);
       const delegation = yield* TeamHubDelegationService.TeamHubDelegationService;
-      yield* delegation.reviewContract({ projectId: caller.projectId, taskId, decision, sha }).pipe(
-        Effect.mapError(
-          (error) =>
-            new OrchestratorMcpFailure({
-              code: error.reason === "hub_failed" ? "orchestration_error" : "invalid_request",
-              message: error.message,
-            }),
-        ),
-      );
+      yield* delegation
+        .reviewContract({ projectId: caller.projectId, taskId, decision, sha, resolvedRepository })
+        .pipe(
+          Effect.mapError(
+            (error) =>
+              new OrchestratorMcpFailure({
+                code: error.reason === "hub_failed" ? "orchestration_error" : "invalid_request",
+                message: error.message,
+              }),
+          ),
+        );
       return { sent: true };
     }),
   team_check_contract: ({ taskId }) =>
@@ -196,6 +205,6 @@ export const TeamHubHandlersLive = TeamHubToolkit.toLayer({
   list_contract_changes: () =>
     Effect.gen(function* () {
       const { caller } = yield* readCaller();
-      return { changes: (yield* snapshot(caller.projectId)).contractChanges };
+      return { changes: (yield* snapshot(caller.projectId)).snapshot.contractChanges };
     }),
 });
