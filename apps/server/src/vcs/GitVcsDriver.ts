@@ -474,7 +474,7 @@ function parseGitRemoteVerboseOutput(
       continue;
     }
 
-    const match = /^(\S+)\s+(\S+)\s+\((fetch|push)\)$/.exec(trimmed);
+    const match = /^(\S+)\s+(.+?)\s+\((fetch|push)\)$/.exec(trimmed);
     if (!match) {
       continue;
     }

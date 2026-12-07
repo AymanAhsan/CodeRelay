@@ -202,6 +202,25 @@ it.layer(NodeServices.layer)("RepositoryIdentityResolverLive", (it) => {
     }).pipe(Effect.provide(RepositoryIdentityResolver.layer)),
   );
 
+  it.effect("reads a local remote path containing spaces whole", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const cwd = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "t3-repository-identity-spaced-remote-test-",
+      });
+      const remoteUrl = "C:/Users/Some Name/repos/app.git";
+
+      yield* git(cwd, ["init"]);
+      yield* git(cwd, ["remote", "add", "origin", remoteUrl]);
+
+      const resolver = yield* RepositoryIdentityResolver.RepositoryIdentityResolver;
+      const identity = yield* resolver.resolve(cwd);
+
+      expect(identity?.locator.remoteUrl).toBe(remoteUrl);
+      expect(identity?.canonicalKey).toBe("c:/users/some name/repos/app");
+    }).pipe(Effect.provide(RepositoryIdentityResolver.layer)),
+  );
+
   it.effect("returns the git top-level root path when resolving from a nested workspace", () =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
