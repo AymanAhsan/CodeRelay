@@ -537,11 +537,22 @@ export async function compareOpenApiSpecs(input: {
     );
   }
 
-  // The proposal is judged first, so its own defects are reported even when the baseline is bad.
-  const proposedValidation = await validateSpec(input.proposed, proposed.document);
+  const baselineDetected = baselineKind;
+  const canValidateBaseline =
+    baselineDetected?.kind === "spec" &&
+    input.baseline !== null &&
+    !hasExternalRef(baselineDetected.document);
+
+  // Validate proposed and baseline in parallel when both are specs, but judge the proposal first
+  // so its own defects are reported even when the baseline is bad.
+  const [proposedValidation, baselineValidation] = await Promise.all([
+    validateSpec(input.proposed, proposed.document),
+    canValidateBaseline
+      ? validateSpec(input.baseline, baselineDetected.document)
+      : Promise.resolve(null),
+  ]);
   if (!proposedValidation.ok) return result("invalid", proposed.format, proposedValidation.error);
 
-  const baselineDetected = input.baseline === null ? null : detect(input.baseline);
   // A broken baseline means the check cannot run. That blocks (`unavailable`) rather than passing.
   const baselineBroken = (reason: string) =>
     result(
@@ -568,7 +579,9 @@ export async function compareOpenApiSpecs(input: {
       `Baseline ${input.baseline.path} references other files, so it cannot be compared.`,
     );
   }
-  const baselineValidation = await validateSpec(input.baseline, baselineDetected.document);
+  if (baselineValidation === null) {
+    return result("unavailable", proposed.format, "The baseline spec could not be read.");
+  }
   if (!baselineValidation.ok) {
     return baselineBroken(baselineValidation.reason);
   }

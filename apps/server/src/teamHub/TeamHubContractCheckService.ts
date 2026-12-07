@@ -2,6 +2,7 @@ import {
   CommandId,
   DEFAULT_PROVIDER_INTERACTION_MODE,
   isTeamHubContractCheckCurrent,
+  type ProjectId,
   TEAM_HUB_TASK_TEXT_MAX_LENGTH,
   type TeamHubContractBaseline,
   type TeamHubContractCheck,
@@ -112,7 +113,7 @@ const MODE_GUIDANCE = {
 } as const;
 
 /** The first message of a revision thread. It changes the spec only; it never implements the task. */
-export function revisionPrompt(input: {
+function revisionPrompt(input: {
   readonly task: TeamHubTask;
   readonly mode: keyof typeof MODE_GUIDANCE;
   readonly instructions: string;
@@ -198,6 +199,7 @@ const make = Effect.gen(function* () {
   const run = Effect.fn("TeamHubContractCheckService.run")(function* (
     taskId: string,
     force: boolean,
+    batchProjects?: Map<string, ProjectId>,
   ) {
     const snapshot = yield* connected();
     const { task, contract } = yield* partyTask(snapshot, taskId);
@@ -214,7 +216,11 @@ const make = Effect.gen(function* () {
       return cached;
     }
 
-    const project = yield* findProject(snapshot.team.repo).pipe(Effect.mapError(projectFailed));
+    const repo = snapshot.team.repo;
+    const project = yield* findProject(repo, batchProjects?.get(repo)).pipe(
+      Effect.mapError(projectFailed),
+    );
+    batchProjects?.set(repo, project.id);
     const cwd = project.workspaceRoot;
 
     const unavailable = (baseline: TeamHubContractBaseline | null, error: string) => ({
@@ -407,6 +413,7 @@ const make = Effect.gen(function* () {
           for (const key of recorded.keys()) {
             if (!liveCommits.has(commitOf(key))) recorded.delete(key);
           }
+          const batchProjects = new Map<string, ProjectId>();
           for (const task of snapshot.tasks) {
             if (
               task.status !== "suggested" ||
@@ -418,7 +425,8 @@ const make = Effect.gen(function* () {
             const key = keyOf(task);
             if (attempted.has(key)) continue;
             attempted.add(key);
-            yield* checkTask(task.id).pipe(
+            yield* run(task.id, false, batchProjects).pipe(
+              checkLock.withPermits(1),
               Effect.catch((error) => {
                 // Nothing was recorded, so let a later emission try again.
                 if (

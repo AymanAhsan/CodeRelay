@@ -163,6 +163,7 @@ function makeHarness(
     others?: ReadonlyArray<TeamHubTask>;
     emissions?: number;
     failPublishes?: number;
+    removeProjectAfterFirstPublish?: boolean;
   } = {},
 ) {
   const published: TeamHubClientMessage[] = [];
@@ -204,8 +205,16 @@ function makeHarness(
       decideTask: (id) => Effect.sync(() => void hubDecisions.push(id)),
     }),
     Layer.mock(ProjectService.ProjectService)({
-      listShells: () => Effect.succeed([project]),
-      getShell: () => Effect.succeed(Option.some(project)),
+      listShells: () =>
+        Effect.sync(() =>
+          options.removeProjectAfterFirstPublish && published.length > 0 ? [] : [project],
+        ),
+      getShell: () =>
+        Effect.sync(() =>
+          options.removeProjectAfterFirstPublish && published.length > 0
+            ? Option.none()
+            : Option.some(project),
+        ),
     }),
     Layer.mock(ThreadManagement.ThreadManagementService)({}),
     Layer.mock(ThreadLaunch.ThreadLaunchService)({
@@ -408,6 +417,19 @@ describe("TeamHubContractCheckService", () => {
         expect(harness.recorded()).toHaveLength(1);
         expect(harness.published).toMatchObject([
           { type: "record_contract_check", taskId: "mine" },
+        ]);
+      }).pipe(Effect.provide(harness.layer));
+    });
+
+    it.live("stops using a project removed between checks in the same batch", () => {
+      const harness = makeHarness(taskWith({ id: "first" }), {
+        others: [other("second", {})],
+        removeProjectAfterFirstPublish: true,
+      });
+      return Effect.gen(function* () {
+        yield* (yield* TeamHubContractCheckService).startAutomaticChecks;
+        expect(harness.published).toMatchObject([
+          { type: "record_contract_check", taskId: "first" },
         ]);
       }).pipe(Effect.provide(harness.layer));
     });

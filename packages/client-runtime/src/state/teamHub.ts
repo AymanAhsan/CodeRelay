@@ -426,6 +426,19 @@ export const waitForTeamHubThread = Effect.fn("clientRuntime.teamHub.waitForThre
   );
 });
 
+const TEAM_HUB_ACTION_TIMEOUT_MS: Partial<Record<TeamHubAction["type"], number>> = {
+  bootstrap: 20_000,
+  retryBootstrap: 20_000,
+  exposeHub: 45_000, // Sharing waits for Tailscale to issue the HTTPS certificate.
+  unexposeHub: 20_000,
+  startHub: 11 * 60_000, // Docker container startup + hub link print.
+  createLocalTeam: 20_000,
+  setupLink: 15_000,
+  restartHub: 45_000,
+  checkHub: 15_000,
+  deleteTeam: 45_000,
+};
+
 export const runTeamHubAction = Effect.fn("clientRuntime.teamHub.action")(function* (
   prepared: PreparedConnection,
   action: TeamHubAction,
@@ -438,160 +451,107 @@ export const runTeamHubAction = Effect.fn("clientRuntime.teamHub.action")(functi
   const remoteAuthorization = yield* Effect.serviceOption(
     RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization,
   );
-  const common = {
-    prepared,
-    signer,
-    remoteAuthorization,
-    group: "teamHub" as const,
-    method: "POST" as const,
-    timeoutMs: 8_000,
-  };
+  const timeoutMs = TEAM_HUB_ACTION_TIMEOUT_MS[action.type] ?? 8_000;
+  const post = <A, E, R>(
+    request: Parameters<
+      typeof executeAuthenticatedEnvironmentHttpRequest<"teamHub", A, E, R>
+    >[0]["request"],
+  ) =>
+    executeAuthenticatedEnvironmentHttpRequest({
+      prepared,
+      signer,
+      remoteAuthorization,
+      group: "teamHub",
+      method: "POST",
+      timeoutMs,
+      url: (base) => makeEnvironmentHttpApiUrlBuilder(base).teamHub[action.type](),
+      request,
+    });
+
   switch (action.type) {
     case "bootstrap":
-      return yield* executeAuthenticatedEnvironmentHttpRequest({
-        ...common,
-        timeoutMs: 20_000,
-        url: (base) => makeEnvironmentHttpApiUrlBuilder(base).teamHub.bootstrap(),
-        request: ({ client, headers }) => client.bootstrap({ headers, payload: action.input }),
-      });
+      return yield* post(({ client, headers }) =>
+        client.bootstrap({ headers, payload: action.input }),
+      );
     case "retryBootstrap":
-      return yield* executeAuthenticatedEnvironmentHttpRequest({
-        ...common,
-        timeoutMs: 20_000,
-        url: (base) => makeEnvironmentHttpApiUrlBuilder(base).teamHub.retryBootstrap(),
-        request: ({ client, headers }) => client.retryBootstrap({ headers }),
-      });
+      return yield* post(({ client, headers }) => client.retryBootstrap({ headers }));
     case "join":
-      return yield* executeAuthenticatedEnvironmentHttpRequest({
-        ...common,
-        url: (base) => makeEnvironmentHttpApiUrlBuilder(base).teamHub.join(),
-        request: ({ client, headers }) => client.join({ headers, payload: action.input }),
-      });
+      return yield* post(({ client, headers }) => client.join({ headers, payload: action.input }));
     case "exposeHub":
-      return yield* executeAuthenticatedEnvironmentHttpRequest({
-        ...common,
-        // Sharing waits for Tailscale to issue the HTTPS certificate.
-        timeoutMs: 45_000,
-        url: (base) => makeEnvironmentHttpApiUrlBuilder(base).teamHub.exposeHub(),
-        request: ({ client, headers }) => client.exposeHub({ headers, payload: action.input }),
-      });
+      return yield* post(({ client, headers }) =>
+        client.exposeHub({ headers, payload: action.input }),
+      );
     case "unexposeHub":
-      return yield* executeAuthenticatedEnvironmentHttpRequest({
-        ...common,
-        timeoutMs: 20_000,
-        url: (base) => makeEnvironmentHttpApiUrlBuilder(base).teamHub.unexposeHub(),
-        request: ({ client, headers }) => client.unexposeHub({ headers, payload: action.input }),
-      });
+      return yield* post(({ client, headers }) =>
+        client.unexposeHub({ headers, payload: action.input }),
+      );
     case "startHub":
-      return yield* executeAuthenticatedEnvironmentHttpRequest({
-        ...common,
-        // Docker can be slow to create a container, then the hub needs a moment to print its link.
-        timeoutMs: 11 * 60_000,
-        url: (base) => makeEnvironmentHttpApiUrlBuilder(base).teamHub.startHub(),
-        request: ({ client, headers }) => client.startHub({ headers, payload: action.input }),
-      });
+      return yield* post(({ client, headers }) =>
+        client.startHub({ headers, payload: action.input }),
+      );
     case "createLocalTeam":
-      return yield* executeAuthenticatedEnvironmentHttpRequest({
-        ...common,
-        timeoutMs: 20_000,
-        url: (base) => makeEnvironmentHttpApiUrlBuilder(base).teamHub.createLocalTeam(),
-        request: ({ client, headers }) =>
-          client.createLocalTeam({ headers, payload: action.input }),
-      });
+      return yield* post(({ client, headers }) =>
+        client.createLocalTeam({ headers, payload: action.input }),
+      );
     case "setupLink":
-      return yield* executeAuthenticatedEnvironmentHttpRequest({
-        ...common,
-        timeoutMs: 15_000,
-        url: (base) => makeEnvironmentHttpApiUrlBuilder(base).teamHub.setupLink(),
-        request: ({ client, headers }) => client.setupLink({ headers, payload: action.input }),
-      });
+      return yield* post(({ client, headers }) =>
+        client.setupLink({ headers, payload: action.input }),
+      );
     case "restartHub":
-      return yield* executeAuthenticatedEnvironmentHttpRequest({
-        ...common,
-        // The server waits up to 30s for Docker, then a few seconds for the hub's link.
-        timeoutMs: 45_000,
-        url: (base) => makeEnvironmentHttpApiUrlBuilder(base).teamHub.restartHub(),
-        request: ({ client, headers }) => client.restartHub({ headers, payload: action.input }),
-      });
+      return yield* post(({ client, headers }) =>
+        client.restartHub({ headers, payload: action.input }),
+      );
     case "checkHub":
-      return yield* executeAuthenticatedEnvironmentHttpRequest({
-        ...common,
-        timeoutMs: 15_000,
-        url: (base) => makeEnvironmentHttpApiUrlBuilder(base).teamHub.checkHub(),
-        request: ({ client, headers }) => client.checkHub({ headers, payload: action.input }),
-      });
+      return yield* post(({ client, headers }) =>
+        client.checkHub({ headers, payload: action.input }),
+      );
     case "deleteTeam":
-      return yield* executeAuthenticatedEnvironmentHttpRequest({
-        ...common,
-        timeoutMs: 45_000,
-        url: (base) => makeEnvironmentHttpApiUrlBuilder(base).teamHub.deleteTeam(),
-        request: ({ client, headers }) =>
-          client.deleteTeam({ headers, payload: { teamId: action.teamId } }),
-      });
+      return yield* post(({ client, headers }) =>
+        client.deleteTeam({ headers, payload: { teamId: action.teamId } }),
+      );
     case "leave":
-      return yield* executeAuthenticatedEnvironmentHttpRequest({
-        ...common,
-        url: (base) => makeEnvironmentHttpApiUrlBuilder(base).teamHub.leave(),
-        request: ({ client, headers }) => client.leave({ headers }),
-      });
+      return yield* post(({ client, headers }) => client.leave({ headers }));
     case "publish":
-      return yield* executeAuthenticatedEnvironmentHttpRequest({
-        ...common,
-        url: (base) => makeEnvironmentHttpApiUrlBuilder(base).teamHub.publish(),
-        // HttpApiClient exposes a union request as overloaded calls; the wire schema validates the union.
-        request: ({ client, headers }) =>
-          client.publish({ headers, payload: action.input as never }),
-      });
+      return yield* post(({ client, headers }) =>
+        client.publish({ headers, payload: action.input as never }),
+      );
     case "invite":
-      return yield* executeAuthenticatedEnvironmentHttpRequest({
-        ...common,
-        url: (base) => makeEnvironmentHttpApiUrlBuilder(base).teamHub.invite(),
-        request: ({ client, headers }) => client.invite({ headers }),
-      });
+      return yield* post(({ client, headers }) => client.invite({ headers }));
     case "revokeInvite":
-      return yield* executeAuthenticatedEnvironmentHttpRequest({
-        ...common,
-        url: (base) => makeEnvironmentHttpApiUrlBuilder(base).teamHub.revokeInvite(),
-        request: ({ client, headers }) =>
-          client.revokeInvite({ headers, payload: { inviteId: action.inviteId } }),
-      });
+      return yield* post(({ client, headers }) =>
+        client.revokeInvite({ headers, payload: { inviteId: action.inviteId } }),
+      );
     case "updateRepo":
-      return yield* executeAuthenticatedEnvironmentHttpRequest({
-        ...common,
-        url: (base) => makeEnvironmentHttpApiUrlBuilder(base).teamHub.updateRepo(),
-        request: ({ client, headers }) =>
-          client.updateRepo({
-            headers,
-            payload:
-              action.baseBranch === undefined
-                ? { repo: action.repo }
-                : { repo: action.repo, baseBranch: action.baseBranch },
-          }),
-      });
+      return yield* post(({ client, headers }) =>
+        client.updateRepo({
+          headers,
+          payload:
+            action.baseBranch === undefined
+              ? { repo: action.repo }
+              : { repo: action.repo, baseBranch: action.baseBranch },
+        }),
+      );
     case "updateAdvertisedUrl":
-      return yield* executeAuthenticatedEnvironmentHttpRequest({
-        ...common,
-        url: (base) => makeEnvironmentHttpApiUrlBuilder(base).teamHub.updateAdvertisedUrl(),
-        request: ({ client, headers }) =>
-          client.updateAdvertisedUrl({ headers, payload: { url: action.url } }),
-      });
+      return yield* post(({ client, headers }) =>
+        client.updateAdvertisedUrl({ headers, payload: { url: action.url } }),
+      );
     case "removeMember":
-      return yield* executeAuthenticatedEnvironmentHttpRequest({
-        ...common,
-        url: (base) => makeEnvironmentHttpApiUrlBuilder(base).teamHub.removeMember(),
-        request: ({ client, headers }) =>
-          client.removeMember({ headers, payload: { memberId: action.memberId } }),
-      });
+      return yield* post(({ client, headers }) =>
+        client.removeMember({ headers, payload: { memberId: action.memberId } }),
+      );
     case "decideTask":
-      const result = yield* executeAuthenticatedEnvironmentHttpRequest({
-        ...common,
-        url: (base) => makeEnvironmentHttpApiUrlBuilder(base).teamHub.decideTask(),
-        request: ({ client, headers }) =>
-          client.decideTask({
-            headers,
-            payload: { taskId: action.taskId, decision: action.decision },
-          }),
-      });
+    case "resolveContractCheck": {
+      const result =
+        action.type === "decideTask"
+          ? yield* post(({ client, headers }) =>
+              client.decideTask({
+                headers,
+                payload: { taskId: action.taskId, decision: action.decision },
+              }),
+            )
+          : yield* post(({ client, headers }) =>
+              client.resolveContractCheck({ headers, payload: action.input as never }),
+            );
       if (result.threadId !== null && synchronization) {
         yield* waitForTeamHubThread(
           synchronization.registry,
@@ -600,25 +560,77 @@ export const runTeamHubAction = Effect.fn("clientRuntime.teamHub.action")(functi
         );
       }
       return result;
-    case "resolveContractCheck": {
-      const resolution = yield* executeAuthenticatedEnvironmentHttpRequest({
-        ...common,
-        url: (base) => makeEnvironmentHttpApiUrlBuilder(base).teamHub.resolveContractCheck(),
-        // Same as publish: a union request is overloaded on the client; the wire schema validates it.
-        request: ({ client, headers }) =>
-          client.resolveContractCheck({ headers, payload: action.input as never }),
-      });
-      // A revision thread opens like an accepted task's thread, so clients can navigate to it.
-      if (resolution.threadId !== null && synchronization) {
-        yield* waitForTeamHubThread(
-          synchronization.registry,
-          synchronization.shell,
-          resolution.threadId,
-        );
-      }
-      return resolution;
     }
   }
 });
+
+/** Shared UI state transitions after a Team Hub action succeeds. */
+export function interpretTeamHubActionSuccess(action: TeamHubAction, value: unknown) {
+  const threadId =
+    action.type === "decideTask" &&
+    action.decision === "accepted" &&
+    value !== null &&
+    typeof value === "object" &&
+    "threadId" in value &&
+    typeof value.threadId === "string"
+      ? (value.threadId as ThreadId)
+      : null;
+  return {
+    clearLink:
+      action.type === "bootstrap" || action.type === "retryBootstrap" || action.type === "join",
+    closeRepoEditor: action.type === "updateRepo",
+    clearAddressDraft: action.type === "updateAdvertisedUrl",
+    closeAreasEditor: action.type === "publish" && action.input.type === "set_domains",
+    invite: action.type === "invite" ? (value as TeamHubInvite) : null,
+    openThreadId: threadId,
+  };
+}
+
+export function toggleTeamHubAutoAcceptAction(self: TeamHubMember | undefined): TeamHubAction {
+  return {
+    type: "publish",
+    input: {
+      type: "set_auto_accept",
+      policy: {
+        trustedAuthorIds: self?.autoAccept?.trustedAuthorIds ?? [],
+        remainingStarts: (self?.autoAccept?.remainingStarts ?? 0) > 0 ? 0 : 3,
+      },
+    },
+  };
+}
+
+export function toggleTeamHubTrustAction(
+  self: TeamHubMember | undefined,
+  memberId: string,
+): TeamHubAction {
+  const trusted = self?.autoAccept?.trustedAuthorIds ?? [];
+  return {
+    type: "publish",
+    input: {
+      type: "set_auto_accept",
+      policy: {
+        remainingStarts: 0,
+        trustedAuthorIds: trusted.includes(memberId)
+          ? trusted.filter((id) => id !== memberId)
+          : [...trusted, memberId],
+      },
+    },
+  };
+}
+
+export function agreeTeamHubContractAction(
+  task: Pick<TeamHubTask, "id" | "contract">,
+): TeamHubAction {
+  return {
+    type: "publish",
+    input: { type: "agree_contract", taskId: task.id, sha: task.contract?.sha ?? "" },
+  };
+}
+
+export function teamHubMemberNameMap(snapshot: TeamHubSnapshot | null): Map<string, string> {
+  const map = new Map<string, string>();
+  if (snapshot) for (const member of snapshot.members) map.set(member.id, member.name);
+  return map;
+}
 
 export * from "./teamHubContractCheck.ts";

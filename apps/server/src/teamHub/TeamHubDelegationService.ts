@@ -65,6 +65,11 @@ export class TeamHubDelegationError extends Schema.TaggedError<TeamHubDelegation
   }
 }
 
+interface ResolvedTeamRepository {
+  readonly workspaceRoot: string;
+  readonly repoCanonicalKey: string;
+}
+
 /** Posts teammate tasks, routing contract tasks by domain and pinning them to a pushed commit. */
 export class TeamHubDelegationService extends Context.Service<
   TeamHubDelegationService,
@@ -74,6 +79,7 @@ export class TeamHubDelegationService extends Context.Service<
       readonly text: string;
       readonly assigneeId: string | null;
       readonly contract: TeamHubContractRef | null;
+      readonly resolvedRepository?: ResolvedTeamRepository | undefined;
     }) => Effect.Effect<{ readonly assigneeId: string | null }, TeamHubDelegationError>;
     /**
      * Agrees to a contract task's current commit, or proposes a new commit on the same branch
@@ -84,6 +90,7 @@ export class TeamHubDelegationService extends Context.Service<
       readonly taskId: string;
       readonly decision: "agree" | "revise";
       readonly sha: string;
+      readonly resolvedRepository?: ResolvedTeamRepository | undefined;
     }) => Effect.Effect<void, TeamHubDelegationError>;
     readonly completeTask: (input: {
       readonly projectId: ProjectId;
@@ -103,14 +110,28 @@ const make = Effect.gen(function* () {
   const projects = yield* ProjectService.ProjectService;
   const git = yield* GitVcsDriver.GitVcsDriver;
 
-  const projectRoot = (projectId: ProjectId, repo: string) =>
+  const projectRoot = (
+    projectId: ProjectId,
+    repo: string,
+    resolvedRepository?: ResolvedTeamRepository,
+  ) =>
     Effect.gen(function* () {
+      const expectedKey = normalizeGitRemoteUrl(repo);
+      if (resolvedRepository !== undefined && resolvedRepository.repoCanonicalKey === expectedKey) {
+        const current = yield* projects.getShell(projectId).pipe(Effect.orElseSucceed(Option.none));
+        if (
+          Option.isSome(current) &&
+          current.value.workspaceRoot === resolvedRepository.workspaceRoot
+        ) {
+          return resolvedRepository.workspaceRoot;
+        }
+      }
       const project = yield* projects
         .getShell(projectId, { resolveRepositoryIdentity: true })
         .pipe(Effect.orElseSucceed(Option.none));
       if (
         Option.isNone(project) ||
-        project.value.repositoryIdentity?.canonicalKey !== normalizeGitRemoteUrl(repo)
+        project.value.repositoryIdentity?.canonicalKey !== expectedKey
       ) {
         return yield* new TeamHubDelegationError({ reason: "project_mismatch" });
       }
@@ -142,10 +163,10 @@ const make = Effect.gen(function* () {
 
   const postTask: TeamHubDelegationService["Service"]["postTask"] = Effect.fn(
     "TeamHubDelegationService.postTask",
-  )(function* ({ projectId, text, assigneeId, contract }) {
+  )(function* ({ projectId, text, assigneeId, contract, resolvedRepository }) {
     const snapshot = (yield* hub.state).snapshot;
     if (snapshot === null) return yield* new TeamHubDelegationError({ reason: "disconnected" });
-    const workspaceRoot = yield* projectRoot(projectId, snapshot.team.repo);
+    const workspaceRoot = yield* projectRoot(projectId, snapshot.team.repo, resolvedRepository);
 
     let assignee = assigneeId;
     let pinned = contract;
@@ -181,10 +202,10 @@ const make = Effect.gen(function* () {
 
   const reviewContract: TeamHubDelegationService["Service"]["reviewContract"] = Effect.fn(
     "TeamHubDelegationService.reviewContract",
-  )(function* ({ projectId, taskId, decision, sha }) {
+  )(function* ({ projectId, taskId, decision, sha, resolvedRepository }) {
     const snapshot = (yield* hub.state).snapshot;
     if (snapshot === null) return yield* new TeamHubDelegationError({ reason: "disconnected" });
-    const workspaceRoot = yield* projectRoot(projectId, snapshot.team.repo);
+    const workspaceRoot = yield* projectRoot(projectId, snapshot.team.repo, resolvedRepository);
     const task = snapshot.tasks.find((item) => item.id === taskId);
     if (
       task === undefined ||

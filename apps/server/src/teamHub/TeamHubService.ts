@@ -14,6 +14,8 @@ import type { ThreadId } from "@t3tools/contracts";
 import {
   TEAM_HUB_PROTOCOL_VERSION,
   TeamHubBootstrapInput,
+  TeamHubMemberDelta as TeamHubMemberDeltaSchema,
+  applyTeamHubMemberDelta,
   normalizeTeamHubAdvertisedUrl,
   TeamHubSnapshot as TeamHubSnapshotSchema,
 } from "@t3tools/contracts/teamHub";
@@ -31,12 +33,14 @@ import * as ServerSettings from "../serverSettings.ts";
 import * as TeamHubDocker from "./TeamHubDocker.ts";
 
 const CREDENTIAL_NAME = "team-hub-membership";
+const RESYNC_TIMEOUT_MS = 5_000;
 const ACTIVE_BOOTSTRAP_NAME = "team-hub-pending-bootstrap";
 const BOOTSTRAP_RECORD_PREFIX = "team-hub-bootstrap-";
 const BOOTSTRAP_RECORD_KEY = /^team-hub-bootstrap-[0-9a-f]{64}$/;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 const decodeSnapshot = Schema.decodeUnknownSync(TeamHubSnapshotSchema);
+const decodeDelta = Schema.decodeUnknownSync(TeamHubMemberDeltaSchema);
 const PendingBootstrap = Schema.Struct({
   input: TeamHubBootstrapInput,
   operationSecret: Schema.String.check(Schema.isPattern(/^[A-Za-z0-9_-]{43}$/)),
@@ -165,6 +169,9 @@ const make = Effect.gen(function* () {
   let credential: string | null = null;
   let socket: WebSocket | null = null;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  let reconnectAttempt = 0;
+  let lastSeq: number | null = null;
+  let resyncTimer: ReturnType<typeof setTimeout> | null = null;
   let stopped = false;
   // Resent after every hello, so the hub learns it again after a reconnect or a hub restart.
   let activity: TeamHubActivity | null = null;
@@ -185,11 +192,19 @@ const make = Effect.gen(function* () {
     );
   };
 
+  const clearResyncTimer = () => {
+    if (resyncTimer !== null) clearTimeout(resyncTimer);
+    resyncTimer = null;
+  };
+
   const disconnect = () => {
     if (reconnectTimer) clearTimeout(reconnectTimer);
     reconnectTimer = null;
-    socket?.close();
+    lastSeq = null;
+    clearResyncTimer();
+    const current = socket;
     socket = null;
+    current?.close();
     setState({ ...state, status: "disconnected", snapshot: null });
   };
 
@@ -212,10 +227,20 @@ const make = Effect.gen(function* () {
     setState({ ...state, status: "connecting", error: null });
     current.addEventListener("open", () => {
       if (socket !== current) return;
-      current.send(JSON.stringify({ type: "hello", credential }));
+      lastSeq = null;
+      current.send(JSON.stringify({ type: "hello", credential, deltas: true }));
       sendActivity();
       sendRepoAccess();
     });
+    const requestResync = () => {
+      lastSeq = null;
+      if (resyncTimer !== null || current.readyState !== WebSocket.OPEN) return;
+      resyncTimer = setTimeout(() => {
+        if (socket === current) connect();
+      }, RESYNC_TIMEOUT_MS);
+      setState({ ...state, status: "connecting", snapshot: null, error: null });
+      current.send(JSON.stringify({ type: "resync" }));
+    };
     current.addEventListener("message", (event) => {
       if (socket !== current) return;
       try {
@@ -227,10 +252,37 @@ const make = Effect.gen(function* () {
           message.type === "snapshot" &&
           "snapshot" in message
         ) {
+          const decoded = decodeSnapshot(message.snapshot);
+          reconnectAttempt = 0;
+          clearResyncTimer();
+          lastSeq = "seq" in message && typeof message.seq === "number" ? message.seq : null;
           setState({
             ...state,
             status: "connected",
-            snapshot: decodeSnapshot(message.snapshot),
+            snapshot: decoded,
+            error: null,
+          });
+        } else if (
+          message &&
+          typeof message === "object" &&
+          "type" in message &&
+          message.type === "delta"
+        ) {
+          const delta = decodeDelta(message);
+          if (state.snapshot === null || lastSeq === null || delta.seq !== lastSeq + 1) {
+            requestResync();
+            return;
+          }
+          const nextSnapshot = applyTeamHubMemberDelta(state.snapshot, delta);
+          if (nextSnapshot === null) {
+            requestResync();
+            return;
+          }
+          lastSeq = delta.seq;
+          setState({
+            ...state,
+            status: "connected",
+            snapshot: nextSnapshot,
             error: null,
           });
         } else if (
@@ -244,11 +296,14 @@ const make = Effect.gen(function* () {
           setState({ ...state, error: message.message });
         }
       } catch {
+        requestResync();
         setState({ ...state, error: "Hub sent an invalid response" });
       }
     });
     current.addEventListener("close", (event) => {
       if (socket !== current) return;
+      lastSeq = null;
+      clearResyncTimer();
       socket = null;
       setState({
         ...state,
@@ -256,7 +311,11 @@ const make = Effect.gen(function* () {
         snapshot: null,
         error: event.code === 4003 ? "Membership revoked" : "Hub disconnected",
       });
-      if (!stopped && event.code !== 4003) reconnectTimer = setTimeout(connect, 3000);
+      if (!stopped && event.code !== 4003) {
+        const baseMs = Math.min(30_000, 1_500 * 2 ** Math.min(reconnectAttempt++, 4));
+        const jitterMs = Math.round((baseMs * NodeCrypto.randomInt(800, 1201)) / 1000);
+        reconnectTimer = setTimeout(connect, jitterMs);
+      }
     });
     current.addEventListener("error", () => {
       if (socket === current) setState({ ...state, error: "Cannot reach team hub" });

@@ -1,5 +1,5 @@
 /** Area glob for a file tree row: a folder owns everything below it, a file owns itself. */
-export function areaForPath(path: string, kind: "file" | "directory"): string {
+function areaForPath(path: string, kind: "file" | "directory"): string {
   return kind === "directory" ? `${path}/**` : path;
 }
 

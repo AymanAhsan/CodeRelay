@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off globalConsole:off globalTimers:off - The standalone hub binds a Node HTTP and WebSocket process.
+// @effect-diagnostics nodeBuiltinImport:off globalConsole:off globalTimers:off globalDate:off - The standalone hub binds a Node HTTP and WebSocket process.
 import * as NodeHttp from "node:http";
 import type * as NodeStream from "node:stream";
 import { Schema } from "effect";
@@ -7,6 +7,7 @@ import {
   TEAM_HUB_PROTOCOL_VERSION,
   TeamHubClientMessage,
   type TeamHubActivity,
+  type TeamHubMemberPatch,
   type TeamHubRepoAccess,
 } from "@t3tools/contracts/teamHub";
 import { ThreadId } from "@t3tools/contracts";
@@ -18,7 +19,17 @@ const decodeThreadId = Schema.decodeUnknownSync(ThreadId);
 type Connected = {
   socket: WebSocket;
   member: ReturnType<HubStore["authenticate"]>;
-  credential: string;
+  deltas: boolean;
+  synced: boolean;
+};
+
+type PendingFlush = {
+  handle: NodeJS.Immediate;
+  full: boolean;
+  memberPatches: Map<
+    string,
+    { id: string; online?: boolean; activity?: TeamHubActivity; repoAccess?: TeamHubRepoAccess }
+  >;
 };
 
 function json(response: NodeHttp.ServerResponse, status: number, value: unknown) {
@@ -108,34 +119,152 @@ export async function createHubServer(
     );
   const snapshot = (member: Connected["member"]) =>
     store.snapshot(member, online(member.team_id), activity, repoAccess);
-  /** Applies a client message and reports whether the team needs a fresh snapshot. */
-  const apply = (member: Connected["member"], message: TeamHubClientMessage) => {
-    if (message.type === "set_repo_access") {
-      if (repoAccess.get(member.id) === message.access) return false;
-      repoAccess.set(member.id, message.access);
-      return true;
-    }
-    if (message.type !== "set_activity") {
-      store.publish(member, message);
-      return true;
-    }
-    const prior = activity.get(member.id);
-    if (prior?.provider === message.provider && prior.working === message.working) return false;
-    activity.set(member.id, { provider: message.provider, working: message.working });
-    return true;
-  };
-  const broadcast = (teamId: string) => {
-    for (const connection of connections) {
-      if (connection.member.team_id !== teamId || connection.socket.readyState !== WebSocket.OPEN)
-        continue;
+  const teamSeq = new Map<string, number>();
+  const pendingFlushes = new Map<string, PendingFlush>();
+
+  const sendFullSnapshots = (
+    teamId: string,
+    targets: ReadonlyArray<Connected>,
+    onlineIds: ReadonlySet<string>,
+    seq: number,
+  ) => {
+    if (targets.length === 0) return;
+    const shared = store.teamSnapshotShared(teamId, onlineIds, activity, repoAccess);
+    const bodyTail = JSON.stringify(shared.body).slice(1);
+    let adminTeamJson: string | null = null;
+    let memberTeamJson: string | null = null;
+    for (const connection of targets) {
+      const teamJson =
+        connection.member.role === "admin"
+          ? (adminTeamJson ??= JSON.stringify({
+              ...shared.team,
+              advertisedUrl: shared.advertisedUrl,
+            }))
+          : (memberTeamJson ??= JSON.stringify(shared.team));
       connection.socket.send(
-        JSON.stringify({
-          type: "snapshot",
-          protocolVersion: TEAM_HUB_PROTOCOL_VERSION,
-          snapshot: snapshot(connection.member),
-        }),
+        `{"type":"snapshot","protocolVersion":${TEAM_HUB_PROTOCOL_VERSION},"seq":${seq},"snapshot":{"team":${teamJson},"selfId":${JSON.stringify(connection.member.id)},${bodyTail}}`,
       );
+      connection.synced = true;
     }
+  };
+
+  const cancelPending = (teamId: string) => {
+    const pending = pendingFlushes.get(teamId);
+    if (pending !== undefined) {
+      clearImmediate(pending.handle);
+      pendingFlushes.delete(teamId);
+    }
+    return pending;
+  };
+
+  const flushBroadcast = (teamId: string, forceFull = false) => {
+    const pending = cancelPending(teamId);
+    const full = forceFull || (pending?.full ?? false);
+    const patches = pending?.memberPatches;
+    const hasPatches = patches !== undefined && patches.size > 0;
+    const recipients: Connected[] = [];
+    const onlineIds = new Set<string>();
+    for (const connection of connections) {
+      if (connection.member.team_id !== teamId) continue;
+      onlineIds.add(connection.member.id);
+      if (connection.socket.readyState === WebSocket.OPEN) recipients.push(connection);
+    }
+    if (recipients.length === 0) return;
+
+    const prevSeq = teamSeq.get(teamId) ?? 0;
+    const seq = full || hasPatches ? prevSeq + 1 : prevSeq;
+    if (seq !== prevSeq) teamSeq.set(teamId, seq);
+
+    if (full) {
+      sendFullSnapshots(teamId, recipients, onlineIds, seq);
+      return;
+    }
+
+    const fullTargets: Connected[] = [];
+    const deltaTargets: Connected[] = [];
+    for (const connection of recipients) {
+      if (!connection.synced) {
+        fullTargets.push(connection);
+      } else if (hasPatches) {
+        if (connection.deltas) deltaTargets.push(connection);
+        else fullTargets.push(connection);
+      }
+    }
+    if (fullTargets.length > 0) {
+      sendFullSnapshots(teamId, fullTargets, onlineIds, seq);
+    }
+    if (deltaTargets.length > 0 && hasPatches) {
+      const members: TeamHubMemberPatch[] = [...patches.values()];
+      const deltaJson = JSON.stringify({
+        type: "delta",
+        protocolVersion: TEAM_HUB_PROTOCOL_VERSION,
+        seq,
+        serverTime: Date.now(),
+        members,
+      });
+      for (const connection of deltaTargets) connection.socket.send(deltaJson);
+    }
+  };
+
+  const ensurePending = (teamId: string): PendingFlush => {
+    let pending = pendingFlushes.get(teamId);
+    if (pending !== undefined) return pending;
+    const handle = setImmediate(() => {
+      try {
+        flushBroadcast(teamId);
+      } catch (error) {
+        console.error("Failed to broadcast team snapshot", error);
+      }
+    });
+    pending = { handle, full: false, memberPatches: new Map() };
+    pendingFlushes.set(teamId, pending);
+    return pending;
+  };
+
+  const broadcast = (teamId: string) => {
+    const pending = ensurePending(teamId);
+    pending.full = true;
+    pending.memberPatches.clear();
+  };
+
+  const scheduleMemberDelta = (
+    teamId: string,
+    memberId: string,
+    patch: { online?: boolean; activity?: TeamHubActivity; repoAccess?: TeamHubRepoAccess },
+  ) => {
+    const pending = ensurePending(teamId);
+    if (pending.full) return;
+    const existing = pending.memberPatches.get(memberId);
+    pending.memberPatches.set(
+      memberId,
+      existing ? { ...existing, ...patch } : { id: memberId, ...patch },
+    );
+  };
+
+  const isMemberOnline = (teamId: string, memberId: string) => {
+    for (const item of connections) {
+      if (item.member.team_id === teamId && item.member.id === memberId) return true;
+    }
+    return false;
+  };
+
+  /** Applies a client message and schedules either a full snapshot or an incremental member delta. */
+  const applyAndNotify = (member: Connected["member"], message: TeamHubClientMessage) => {
+    if (message.type === "set_repo_access") {
+      if (repoAccess.get(member.id) === message.access) return;
+      repoAccess.set(member.id, message.access);
+      scheduleMemberDelta(member.team_id, member.id, { repoAccess: message.access });
+      return;
+    }
+    if (message.type === "set_activity") {
+      const prior = activity.get(member.id);
+      if (prior?.provider === message.provider && prior.working === message.working) return;
+      const next = { provider: message.provider, working: message.working };
+      activity.set(member.id, next);
+      scheduleMemberDelta(member.team_id, member.id, { activity: next });
+      return;
+    }
+    if (store.publish(member, message)) broadcast(member.team_id);
   };
   const server = NodeHttp.createServer(async (request, response) => {
     try {
@@ -188,7 +317,7 @@ export async function createHubServer(
         } catch {
           throw new HubError("Invalid team message", 400);
         }
-        if (apply(member, message)) broadcast(member.team_id);
+        applyAndNotify(member, message);
         return json(response, 200, { ok: true });
       }
       if (request.method === "POST" && url.pathname === "/api/invites") {
@@ -223,6 +352,8 @@ export async function createHubServer(
         const input = await body(request);
         const member = authenticate(store, request);
         const result = store.deleteTeam(member, string(input.teamId, "team ID"));
+        cancelPending(member.team_id);
+        teamSeq.delete(member.team_id);
         for (const connection of connections) {
           if (connection.member.team_id === member.team_id) {
             connections.delete(connection);
@@ -242,8 +373,12 @@ export async function createHubServer(
             : string(input.baseBranch, "base branch");
         const repoChanged = store.updateRepo(member, string(input.repo, "repository"), baseBranch);
         // Earlier checks were against the old repository; each server reports again.
-        if (repoChanged) for (const { id } of snapshot(member).members) repoAccess.delete(id);
-        broadcast(member.team_id);
+        if (repoChanged) {
+          for (const id of store.listActiveMemberIds(member.team_id)) repoAccess.delete(id);
+          flushBroadcast(member.team_id, true);
+        } else {
+          broadcast(member.team_id);
+        }
         return json(response, 200, { ok: true });
       }
       if (request.method === "POST" && url.pathname === "/api/team/advertised-url") {
@@ -349,17 +484,38 @@ export async function createHubServer(
             throw new HubError("Authentication required", 401);
           }
           const credential = (parsed as { credential: string }).credential;
+          const deltas = (parsed as { deltas?: unknown }).deltas === true;
           const member = store.authenticate(credential);
           clearTimeout(authDeadline);
-          connection = { socket, member, credential };
+          const wasOnline = isMemberOnline(member.team_id, member.id);
+          connection = { socket, member, deltas, synced: false };
           connections.add(connection);
-          broadcast(member.team_id);
+          if (!wasOnline) {
+            scheduleMemberDelta(member.team_id, member.id, { online: true });
+          } else {
+            ensurePending(member.team_id);
+          }
           return;
         }
         // A removed member's already-open socket must lose write access immediately.
-        store.authenticate(connection.credential);
+        store.assertActiveMember(connection.member.id);
+        if (
+          parsed &&
+          typeof parsed === "object" &&
+          !Array.isArray(parsed) &&
+          (parsed as Record<string, unknown>).type === "resync"
+        ) {
+          const seq = teamSeq.get(connection.member.team_id) ?? 0;
+          sendFullSnapshots(
+            connection.member.team_id,
+            [connection],
+            online(connection.member.team_id),
+            seq,
+          );
+          return;
+        }
         const message = decodeClientMessage(parsed);
-        if (apply(connection.member, message)) broadcast(connection.member.team_id);
+        applyAndNotify(connection.member, message);
       } catch (error) {
         if (error instanceof HubError && error.status === 401) {
           socket.close(4003, "Membership revoked or invalid");
@@ -375,9 +531,10 @@ export async function createHubServer(
     });
     socket.on("close", () => {
       clearTimeout(authDeadline);
-      if (connection) {
-        connections.delete(connection);
-        broadcast(connection.member.team_id);
+      if (connection && connections.delete(connection)) {
+        if (!isMemberOnline(connection.member.team_id, connection.member.id)) {
+          scheduleMemberDelta(connection.member.team_id, connection.member.id, { online: false });
+        }
       }
     });
   });
@@ -392,6 +549,8 @@ export async function createHubServer(
     port: address.port,
     close: async () => {
       clearInterval(heartbeat);
+      for (const pending of pendingFlushes.values()) clearImmediate(pending.handle);
+      pendingFlushes.clear();
       for (const connection of connections) connection.socket.terminate();
       await new Promise<void>((resolve) => server.close(() => resolve()));
       wss.close();

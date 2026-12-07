@@ -11,7 +11,12 @@ import {
   delegatedTeamHubTasks,
   teamHubTaskTurn,
   teamHubCloneRemote,
+  agreeTeamHubContractAction,
+  interpretTeamHubActionSuccess,
   teamHubActionErrorMessage,
+  teamHubMemberNameMap,
+  toggleTeamHubAutoAcceptAction,
+  toggleTeamHubTrustAction,
   teamHubContractCheckView,
   teamHubInviteLink,
   teamHubInviteOrigin,
@@ -150,8 +155,15 @@ function AdminInvites({
   );
   const invites = Option.getOrNull(AsyncResult.value(useAtomValue(query))) ?? [];
   useEffect(() => {
-    const timer = setInterval(() => appAtomRegistry.refresh(query), 5_000);
-    return () => clearInterval(timer);
+    const refresh = () => {
+      if (!document.hidden) appAtomRegistry.refresh(query);
+    };
+    const timer = setInterval(refresh, 5_000);
+    document.addEventListener("visibilitychange", refresh);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", refresh);
+    };
   }, [query]);
   const open = invites.filter((item) => !item.usedAt && !item.revokedAt);
   const inviteOrigin = teamHubInviteOrigin(url, advertisedUrl);
@@ -384,28 +396,18 @@ function ConnectedTeamHub({
     const outcome = await command({ prepared, action });
     setBusy(false);
     if (AsyncResult.isSuccess(outcome)) {
-      if (
-        action.type === "bootstrap" ||
-        action.type === "retryBootstrap" ||
-        action.type === "join"
-      ) {
+      const next = interpretTeamHubActionSuccess(action, outcome.value);
+      if (next.clearLink) {
         setJoinLink("");
         setShowResume(false);
       }
-      if (action.type === "updateRepo") setEditingRepo(false);
-      if (action.type === "publish" && action.input.type === "set_domains") setEditingAreas(false);
-      if (action.type === "invite") setInvite(outcome.value as TeamHubInvite);
-      if (
-        action.type === "decideTask" &&
-        action.decision === "accepted" &&
-        "threadId" in outcome.value &&
-        outcome.value.threadId !== null
-      ) {
+      if (next.closeRepoEditor) setEditingRepo(false);
+      if (next.closeAreasEditor) setEditingAreas(false);
+      if (next.invite !== null) setInvite(next.invite);
+      if (next.openThreadId !== null) {
         void navigate({
           to: "/$environmentId/$threadId",
-          params: buildThreadRouteParams(
-            scopeThreadRef(prepared.environmentId, outcome.value.threadId),
-          ),
+          params: buildThreadRouteParams(scopeThreadRef(prepared.environmentId, next.openThreadId)),
         });
       }
       return true;
@@ -422,6 +424,7 @@ function ConnectedTeamHub({
   const self = snapshot?.members.find((member) => member.id === snapshot.selfId);
   const pendingTasks = incomingTeamHubTasks(snapshot, { includeWaiting: true });
   const queuedTasks = queuedTeamHubTasksForOthers(snapshot);
+  const delegatedTasks = snapshot ? delegatedTeamHubTasks(snapshot) : [];
   const teamProject = snapshot
     ? findTeamHubProject(snapshot.team.repo, prepared.environmentId, projects, clones)
     : undefined;
@@ -429,8 +432,8 @@ function ConnectedTeamHub({
     ? (teamProject.repositoryIdentity.rootPath ?? teamProject.workspaceRoot)
     : null;
   const cloneRemote = snapshot ? teamHubCloneRemote(snapshot.team.repo) : null;
-  const memberName = (memberId: string) =>
-    snapshot?.members.find((member) => member.id === memberId)?.name ?? "Teammate";
+  const memberNames = teamHubMemberNameMap(snapshot);
+  const memberName = (memberId: string) => memberNames.get(memberId) ?? "Teammate";
 
   const submit = () => {
     if (busy || (settingUp && stage !== "team")) return;
@@ -1023,18 +1026,7 @@ function ConnectedTeamHub({
                   ((self?.autoAccept?.remainingStarts ?? 0) === 0 &&
                     !self?.autoAccept?.trustedAuthorIds.length)
                 }
-                onClick={() =>
-                  void act({
-                    type: "publish",
-                    input: {
-                      type: "set_auto_accept",
-                      policy: {
-                        trustedAuthorIds: self?.autoAccept?.trustedAuthorIds ?? [],
-                        remainingStarts: (self?.autoAccept?.remainingStarts ?? 0) > 0 ? 0 : 3,
-                      },
-                    },
-                  })
-                }
+                onClick={() => void act(toggleTeamHubAutoAcceptAction(self))}
               >
                 {(self?.autoAccept?.remainingStarts ?? 0) > 0 ? "Turn off" : "Allow 3 starts"}
               </Button>
@@ -1058,20 +1050,7 @@ function ConnectedTeamHub({
                           size="xs"
                           variant="outline"
                           disabled={busy || state.status !== "connected"}
-                          onClick={() =>
-                            void act({
-                              type: "publish",
-                              input: {
-                                type: "set_auto_accept",
-                                policy: {
-                                  remainingStarts: 0,
-                                  trustedAuthorIds: selected
-                                    ? trusted.filter((id) => id !== member.id)
-                                    : [...trusted, member.id],
-                                },
-                              },
-                            })
-                          }
+                          onClick={() => void act(toggleTeamHubTrustAction(self, member.id))}
                         >
                           {selected ? "Remove trust" : "Trust"}
                         </Button>
@@ -1103,7 +1082,8 @@ function ConnectedTeamHub({
               <HubList>
                 {pendingTasks.map((task) => {
                   const turn = teamHubTaskTurn(task, snapshot.selfId);
-                  const acceptBlocked = teamHubContractCheckView(task)?.blocksStart === true;
+                  const checkView = teamHubContractCheckView(task);
+                  const acceptBlocked = checkView?.blocksStart === true;
                   return (
                     <HubListItem
                       key={task.id}
@@ -1112,16 +1092,7 @@ function ConnectedTeamHub({
                           <Button
                             size="xs"
                             disabled={busy || state.status !== "connected"}
-                            onClick={() =>
-                              void act({
-                                type: "publish",
-                                input: {
-                                  type: "agree_contract",
-                                  taskId: task.id,
-                                  sha: task.contract?.sha ?? "",
-                                },
-                              })
-                            }
+                            onClick={() => void act(agreeTeamHubContractAction(task))}
                           >
                             Agree
                           </Button>
@@ -1180,6 +1151,7 @@ function ConnectedTeamHub({
                           key={task.contract.sha}
                           prepared={prepared}
                           task={task}
+                          view={checkView}
                           disabled={state.status !== "connected"}
                         />
                       ) : null}
@@ -1279,7 +1251,7 @@ function ConnectedTeamHub({
             description="Completed work is ready to fetch and integrate. Reopening keeps the original thread; ask the assignee to continue it."
           >
             <HubList>
-              {delegatedTeamHubTasks(snapshot).map((task) => (
+              {delegatedTasks.map((task) => (
                 <HubListItem
                   key={task.id}
                   action={

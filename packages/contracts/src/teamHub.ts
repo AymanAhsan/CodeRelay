@@ -513,8 +513,6 @@ export const TeamHubUpdateRepoInput = Schema.Struct({
 });
 export const TeamHubUpdateAdvertisedUrlInput = Schema.Struct({ url: Text });
 
-export const TeamHubSetDomainsInput = Schema.Struct({ domains: TeamHubDomains });
-
 export const TeamHubRemoveMemberInput = Schema.Struct({ memberId: Id });
 export const TeamHubTaskDecisionInput = Schema.Struct({
   taskId: Id,
@@ -703,6 +701,53 @@ export const TeamHubClientMessage = Schema.Union([
   TeamHubReassignTask,
 ]);
 export type TeamHubClientMessage = typeof TeamHubClientMessage.Type;
+
+export const TeamHubMemberPatch = Schema.Struct({
+  id: Id,
+  online: Schema.optionalKey(Schema.Boolean),
+  activity: Schema.optionalKey(TeamHubActivity),
+  repoAccess: Schema.optionalKey(TeamHubRepoAccess),
+});
+export type TeamHubMemberPatch = typeof TeamHubMemberPatch.Type;
+
+export const TeamHubMemberDelta = Schema.Struct({
+  seq: Schema.Number,
+  serverTime: Schema.optionalKey(Schema.Number),
+  members: Schema.Array(TeamHubMemberPatch),
+});
+export type TeamHubMemberDelta = typeof TeamHubMemberDelta.Type;
+
+/**
+ * Applies an incremental member-state delta to a snapshot, returning a new snapshot or null
+ * when any patched member is not present in the snapshot (signaling a full resync).
+ */
+export function applyTeamHubMemberDelta(
+  snapshot: TeamHubSnapshot,
+  delta: TeamHubMemberDelta,
+): TeamHubSnapshot | null {
+  if (delta.members.length === 0) return snapshot;
+  const patches = new Map<string, TeamHubMemberPatch>();
+  for (const patch of delta.members) patches.set(patch.id, patch);
+  let matched = 0;
+  const members = snapshot.members.map((member) => {
+    const patch = patches.get(member.id);
+    if (patch === undefined) return member;
+    matched += 1;
+    return {
+      ...member,
+      ...(patch.online !== undefined ? { online: patch.online } : {}),
+      ...(patch.activity !== undefined ? { activity: patch.activity } : {}),
+      ...(patch.repoAccess !== undefined ? { repoAccess: patch.repoAccess } : {}),
+    };
+  });
+  if (matched !== patches.size) return null;
+  const serverTime = delta.serverTime;
+  const claims =
+    serverTime !== undefined && snapshot.claims.some((claim) => claim.expiresAt <= serverTime)
+      ? snapshot.claims.filter((claim) => claim.expiresAt > serverTime)
+      : snapshot.claims;
+  return { ...snapshot, members, claims };
+}
 
 /**
  * Matches a repository-relative path against a domain glob. `**` spans

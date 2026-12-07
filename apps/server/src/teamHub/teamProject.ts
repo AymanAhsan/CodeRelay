@@ -2,6 +2,7 @@ import {
   DEFAULT_MODEL_BY_PROVIDER,
   isProviderAvailable,
   type ModelSelection,
+  type ProjectId,
 } from "@t3tools/contracts";
 import { normalizeGitRemoteUrl } from "@t3tools/shared/git";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
@@ -29,8 +30,23 @@ export const makeTeamProjectResolver = Effect.gen(function* () {
   const settings = yield* ServerSettings.ServerSettingsService;
   const providerRegistry = yield* ProviderRegistry.ProviderRegistry;
 
-  const find = Effect.fn("teamProject.find")(function* (teamRepo: string) {
+  const find = Effect.fn("teamProject.find")(function* (
+    teamRepo: string,
+    preferredProjectId?: ProjectId,
+  ) {
     const canonicalKey = normalizeGitRemoteUrl(teamRepo);
+    if (preferredProjectId !== undefined) {
+      const preferred = yield* projects
+        .getShell(preferredProjectId, { resolveRepositoryIdentity: true })
+        .pipe(Effect.orElseSucceed(Option.none));
+      if (
+        Option.isSome(preferred) &&
+        preferred.value.repositoryIdentity?.canonicalKey === canonicalKey
+      ) {
+        return preferred.value;
+      }
+    }
+
     // Listed shells carry only cached identities; await the missing ones so a fresh clone matches.
     const shells = yield* projects.listShells().pipe(
       Effect.flatMap((listed) =>

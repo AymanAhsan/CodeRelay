@@ -485,4 +485,106 @@ describe("team hub server", () => {
       store.close();
     }
   });
+
+  it("negotiates incremental member deltas, preserves legacy snapshots, and supports resync", async () => {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-team-hub-deltas-"));
+    dirs.push(dir);
+    const store = new HubStore(dir);
+    const admin = store.bootstrap(
+      store.setupToken!,
+      "Engineering",
+      "github.com/example/repo",
+      "Alice",
+    );
+    const bob = store.join(
+      store.createInvite(store.authenticate(admin.credential), admin.team.id).token,
+      "Bob",
+    );
+    const server = await createHubServer(store, { host: "127.0.0.1", port: 0 });
+    const url = `ws://127.0.0.1:${server.port}/ws?version=${TEAM_HUB_PROTOCOL_VERSION}`;
+    const openAndWait = (credential: string, deltas: boolean) => {
+      const ws = new WebSocket(url);
+      const queue: Array<Record<string, unknown>> = [];
+      let waiter: ((msg: Record<string, unknown>) => void) | null = null;
+      ws.on("message", (raw) => {
+        const msg = JSON.parse(raw.toString()) as Record<string, unknown>;
+        if (waiter) {
+          const fn = waiter;
+          waiter = null;
+          fn(msg);
+        } else {
+          queue.push(msg);
+        }
+      });
+      const next = () =>
+        queue.length > 0
+          ? Promise.resolve(queue.shift()!)
+          : new Promise<Record<string, unknown>>((resolve) => {
+              waiter = resolve;
+            });
+      const ready = new Promise<void>((resolve) => {
+        ws.once("open", () => {
+          ws.send(
+            JSON.stringify(
+              deltas ? { type: "hello", credential, deltas: true } : { type: "hello", credential },
+            ),
+          );
+          resolve();
+        });
+      });
+      return { ws, ready, next };
+    };
+
+    const deltaAlice = openAndWait(admin.credential, true);
+    let legacyBob: ReturnType<typeof openAndWait> | null = null;
+    let secondAlice: ReturnType<typeof openAndWait> | null = null;
+    try {
+      await deltaAlice.ready;
+      const initAlice = await deltaAlice.next();
+      expect(initAlice.type).toBe("snapshot");
+      expect(typeof initAlice.seq).toBe("number");
+
+      legacyBob = openAndWait(bob.credential, false);
+      await legacyBob.ready;
+      const [bobOnlineDelta, initBob] = await Promise.all([deltaAlice.next(), legacyBob.next()]);
+      expect(bobOnlineDelta.type).toBe("delta");
+      expect(bobOnlineDelta.seq).toBe((initAlice.seq as number) + 1);
+      expect(bobOnlineDelta.members).toEqual([{ id: bob.memberId, online: true }]);
+      expect(initBob.type).toBe("snapshot");
+
+      // Connecting & closing a duplicate socket while another stays open must not emit offline
+      secondAlice = openAndWait(admin.credential, true);
+      await secondAlice.ready;
+      await secondAlice.next();
+      const secondClosed = new Promise<void>((resolve) =>
+        secondAlice!.ws.once("close", () => resolve()),
+      );
+      secondAlice.ws.close();
+      await secondClosed;
+
+      // Activity update -> delta for deltaAlice, full snapshot for legacyBob
+      deltaAlice.ws.send(
+        JSON.stringify({ type: "set_activity", provider: "codex", working: true }),
+      );
+      const [msgAlice, msgBob] = await Promise.all([deltaAlice.next(), legacyBob.next()]);
+      expect(msgAlice.type).toBe("delta");
+      expect(msgAlice.seq).toBe((bobOnlineDelta.seq as number) + 1);
+      expect(msgAlice.members).toEqual([
+        { id: admin.memberId, activity: { provider: "codex", working: true } },
+      ]);
+      expect(msgBob.type).toBe("snapshot");
+
+      // Resync returns a fresh full snapshot at the current seq
+      deltaAlice.ws.send(JSON.stringify({ type: "resync" }));
+      const resynced = await deltaAlice.next();
+      expect(resynced.type).toBe("snapshot");
+      expect(resynced.seq).toBe(msgAlice.seq);
+    } finally {
+      deltaAlice.ws.terminate();
+      legacyBob?.ws.terminate();
+      secondAlice?.ws.terminate();
+      await server.close();
+      store.close();
+    }
+  });
 });

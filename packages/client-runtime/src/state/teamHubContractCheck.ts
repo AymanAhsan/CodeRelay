@@ -55,7 +55,7 @@ const CONFORMANCE_NOTE =
 const GENERIC_COMPATIBLE_DIRECTION =
   "Keep every endpoint, field, and parameter existing callers rely on. Add new ones alongside instead of renaming or removing them, and make new request fields optional.";
 
-export function shortSha(sha: string): string {
+function shortSha(sha: string): string {
   return sha.slice(0, 7);
 }
 
@@ -67,7 +67,7 @@ function describeBaseline(baseline: TeamHubContractBaseline | null | undefined):
 }
 
 /** The recommended direction for a compatible revision, built from the findings' suggestions. */
-export function teamHubCompatibleRevisionDirection(
+function teamHubCompatibleRevisionDirection(
   findings: ReadonlyArray<TeamHubContractCheckFinding>,
 ): string {
   const suggestions = [

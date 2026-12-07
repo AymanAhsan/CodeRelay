@@ -9,7 +9,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
-import type { TeamHubState } from "@t3tools/contracts/teamHub";
+import type { TeamHubSnapshot, TeamHubState } from "@t3tools/contracts/teamHub";
 import { ThreadId } from "@t3tools/contracts";
 import { createHubServer } from "../../../hub/src/server.ts";
 import { HubStore } from "../../../hub/src/store.ts";
@@ -44,6 +44,101 @@ const testSecretLayer = (secrets: Map<string, Uint8Array>) =>
   );
 
 describe("local team hub connector", () => {
+  it.effect("reconnects if resync fails to deliver a valid snapshot", () =>
+    Effect.gen(function* () {
+      const sockets: TestSocket[] = [];
+      class TestSocket extends EventTarget {
+        static readonly OPEN = 1;
+        static readonly CLOSED = 3;
+        readyState = TestSocket.OPEN;
+        readonly sent: unknown[] = [];
+
+        constructor() {
+          super();
+          sockets.push(this);
+        }
+
+        send(data: string) {
+          this.sent.push(JSON.parse(data));
+        }
+
+        close() {
+          this.readyState = TestSocket.CLOSED;
+        }
+
+        receive(message: unknown) {
+          this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(message) }));
+        }
+      }
+
+      const snapshot = (name: string): TeamHubSnapshot => ({
+        team: { id: "11111111-1111-4111-8111-111111111111", name, repo: "github.com/example/repo" },
+        selfId: "22222222-2222-4222-8222-222222222222",
+        members: [],
+        summaries: [],
+        tasks: [],
+        notes: [],
+        claims: [],
+        contractChanges: [],
+      });
+      vi.stubGlobal("WebSocket", TestSocket);
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          vi.useRealTimers();
+          vi.unstubAllGlobals();
+        }),
+      );
+
+      const connector = layer.pipe(
+        Layer.provide(ServerSettings.layerTest({ teamHubUrl: "http://localhost:3000/" })),
+        Layer.provide(
+          testSecretLayer(
+            new Map([["team-hub-membership", new TextEncoder().encode("credential")]]),
+          ),
+        ),
+        Layer.provide(Layer.mock(TeamHubDocker.TeamHubDocker)({})),
+      );
+      yield* Effect.gen(function* () {
+        const hub = yield* TeamHubService;
+        const socket = sockets[0]!;
+        socket.dispatchEvent(new Event("open"));
+        socket.receive({ type: "snapshot", seq: 1, snapshot: snapshot("Initial") });
+        expect((yield* hub.state).snapshot?.team.name).toBe("Initial");
+
+        socket.receive({ type: "delta", seq: 3, members: [] });
+        expect(socket.sent.at(-1)).toEqual({ type: "resync" });
+        expect(yield* hub.state).toMatchObject({ status: "connecting", snapshot: null });
+        socket.receive({ type: "snapshot", seq: 3, snapshot: snapshot("Resynced") });
+        vi.advanceTimersByTime(5_000);
+        expect(sockets).toHaveLength(1);
+        expect((yield* hub.state).snapshot?.team.name).toBe("Resynced");
+
+        socket.receive({ type: "delta", seq: 5, members: [] });
+        socket.receive({ type: "error", message: "Could not resync" });
+        socket.receive({ type: "snapshot", seq: 5, snapshot: {} });
+        socket.receive({ type: "delta", seq: 6, members: [] });
+        expect(socket.sent).toEqual([
+          { type: "hello", credential: "credential", deltas: true },
+          { type: "resync" },
+          { type: "resync" },
+        ]);
+        vi.advanceTimersByTime(5_000);
+
+        expect(socket.readyState).toBe(TestSocket.CLOSED);
+        expect(sockets).toHaveLength(2);
+        const replacement = sockets[1]!;
+        replacement.dispatchEvent(new Event("open"));
+        replacement.receive({ type: "snapshot", seq: 6, snapshot: snapshot("Reconnected") });
+        expect(yield* hub.state).toMatchObject({
+          status: "connected",
+          snapshot: { team: { name: "Reconnected" } },
+          error: null,
+        });
+      }).pipe(Effect.provide(connector), Effect.scoped);
+    }),
+  );
+
   it.effect(
     "recovers a committed bootstrap after restart and retries when startup recovery is offline",
     () =>
