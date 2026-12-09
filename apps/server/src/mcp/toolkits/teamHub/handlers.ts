@@ -9,6 +9,9 @@ import * as TeamHubService from "../../../teamHub/TeamHubService.ts";
 import { readCaller, readMutationCaller, unavailable } from "../../threadAccess.ts";
 import { TeamHubToolkit } from "./tools.ts";
 
+/** Notes stay short; tasks can carry a whole prompt, so the tool schema allows the task limit. */
+const NOTE_TEXT_MAX_LENGTH = 256;
+
 const snapshot = (projectId: ProjectId) =>
   Effect.gen(function* () {
     const hub = yield* TeamHubService.TeamHubService;
@@ -78,6 +81,12 @@ export const TeamHubHandlersLive = TeamHubToolkit.toLayer({
           return yield* new OrchestratorMcpFailure({
             code: "invalid_request",
             message: "A contract can only be attached to a task.",
+          });
+        }
+        if (text.length > NOTE_TEXT_MAX_LENGTH) {
+          return yield* new OrchestratorMcpFailure({
+            code: "invalid_request",
+            message: `A note is limited to ${NOTE_TEXT_MAX_LENGTH} characters. Post longer text as a task.`,
           });
         }
         const hub = yield* TeamHubService.TeamHubService;
