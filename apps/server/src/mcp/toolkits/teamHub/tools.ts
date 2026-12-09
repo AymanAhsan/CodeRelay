@@ -10,6 +10,7 @@ import {
   TeamHubSummary,
   TeamHubTask,
   TeamHubTaskResult,
+  TEAM_HUB_TASK_TEXT_MAX_LENGTH,
 } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import { Tool, Toolkit } from "effect/unstable/ai";
@@ -57,7 +58,10 @@ const TeamPost = Tool.make("team_post", {
     "Without assigneeId, a contract task goes to the one teammate whose domains own the contract path. " +
     "The assignee can agree by accepting, or revise the contract with team_review_contract.",
   parameters: Schema.Struct({
-    text: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(256)),
+    text: Schema.String.check(
+      Schema.isMinLength(1),
+      Schema.isMaxLength(TEAM_HUB_TASK_TEXT_MAX_LENGTH),
+    ),
     kind: Schema.Literals(["note", "task"]),
     assigneeId: Schema.optional(Schema.String),
     contract: Schema.optional(TeamHubContractRef),
