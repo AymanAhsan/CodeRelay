@@ -3,6 +3,7 @@ import {
   EnvironmentId,
   ProjectId,
   ProviderInstanceId,
+  TEAM_HUB_TASK_TEXT_MAX_LENGTH,
   ThreadId,
   type OrchestrationProjectShell,
   type OrchestrationV2ThreadShell,
@@ -90,6 +91,111 @@ const invokeInbox = (
       .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(dependencies));
     return results.at(-1)?.result;
   });
+
+const invokePost = (text: string, kind: "note" | "task") =>
+  Effect.gen(function* () {
+    const projectId = ProjectId.make("notes-api");
+    const threadId = ThreadId.make("bob");
+    const providerInstanceId = ProviderInstanceId.make("codex");
+    const publishedNotes: string[] = [];
+    const publishedTasks: string[] = [];
+    const dependencies = Layer.mergeAll(
+      Layer.mock(TeamHubDelegationService.TeamHubDelegationService)({
+        postTask: (input) =>
+          Effect.sync(() => {
+            publishedTasks.push(input.text);
+            return { assigneeId: null };
+          }),
+      }),
+      Layer.mock(TeamHubContractCheckService.TeamHubContractCheckService)({}),
+      Layer.succeed(McpInvocationContext.McpInvocationContext, {
+        environmentId: EnvironmentId.make("environment"),
+        threadId,
+        providerSessionId: "session",
+        providerInstanceId,
+        issuedAt: 0,
+        capabilities: new Set(["orchestration" as const]),
+      }),
+      Layer.mock(ThreadManagement.ThreadManagementService)({
+        getThreadShell: () =>
+          Effect.succeed({
+            id: threadId,
+            projectId,
+            deletedAt: null,
+            archivedAt: null,
+            activeRunId: "run",
+            providerInstanceId,
+          } as OrchestrationV2ThreadShell),
+      }),
+      Layer.mock(ProjectService.ProjectService)({
+        getShell: () =>
+          Effect.succeedSome({
+            id: projectId,
+            workspaceRoot: "/work/notes-api",
+            repositoryIdentity: { canonicalKey: "github.com/aymanahsan/notes-api" },
+          } as OrchestrationProjectShell),
+      }),
+      Layer.mock(TeamHubService.TeamHubService)({
+        state: Effect.succeed({
+          status: "connected",
+          url: "http://localhost:8080",
+          error: null,
+          snapshot: {
+            team: { id: "team", name: "Team", repo: "https://github.com/AymanAhsan/notes-api.git" },
+            selfId,
+            members: [],
+            summaries: [],
+            notes: [],
+            tasks: [],
+            claims: [],
+            contractChanges: [],
+          },
+        }),
+        publish: (message) =>
+          Effect.sync(() => {
+            if (message.type === "post_note") publishedNotes.push(message.text);
+          }),
+      }),
+    );
+    const toolkit = yield* TeamHubToolkit.pipe(
+      Effect.provide(TeamHubHandlersLive.pipe(Layer.provide(dependencies))),
+    );
+    const results = yield* toolkit
+      .handle("team_post", { text, kind })
+      .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(dependencies));
+    return { result: results.at(-1)?.result, publishedNotes, publishedTasks };
+  });
+
+it.effect("publishes a task whose text exceeds the note limit", () =>
+  Effect.gen(function* () {
+    const text = "a".repeat(TEAM_HUB_TASK_TEXT_MAX_LENGTH);
+    const { result, publishedTasks } = yield* invokePost(text, "task");
+    expect(result).toEqual({ posted: true, assigneeId: null });
+    expect(publishedTasks).toEqual([text]);
+  }),
+);
+
+it.effect("rejects a task text above the task limit", () =>
+  Effect.gen(function* () {
+    const { publishedTasks } = yield* invokePost(
+      "a".repeat(TEAM_HUB_TASK_TEXT_MAX_LENGTH + 1),
+      "task",
+    );
+    expect(publishedTasks).toEqual([]);
+  }),
+);
+
+it.effect("keeps the note limit while allowing a note at it", () =>
+  Effect.gen(function* () {
+    const atLimit = yield* invokePost("a".repeat(256), "note");
+    expect(atLimit.result).toEqual({ posted: true, assigneeId: null });
+    expect(atLimit.publishedNotes).toEqual(["a".repeat(256)]);
+
+    const overLimit = yield* invokePost("a".repeat(257), "note");
+    expect(overLimit.result).toMatchObject({ code: "invalid_request" });
+    expect(overLimit.publishedNotes).toEqual([]);
+  }),
+);
 
 it.effect("allows the matching repository after resolving missing metadata", () =>
   Effect.gen(function* () {
